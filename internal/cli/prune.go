@@ -60,17 +60,18 @@ func runPrune(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no cloud destinations configured")
 	}
 
-	// Active targets set (both canonical and obfuscated keys are valid)
+	// Active targets set (canonical, active obfuscated, legacy public-key obfuscated, and recorded state keys)
 	validKeys := make(map[string]bool)
-	salt := ""
-	if len(cfg.Security.AgePublicKeys) > 0 {
-		salt = cfg.Security.AgePublicKeys[0]
-	}
+	salts := configSalts(cfg)
 	for _, t := range cfg.Targets {
-		validKeys[config.CanonicalCloudKey(cfg.Namespace, t.Name)] = true
+		canon := config.CanonicalCloudKey(cfg.Namespace, t.Name)
+		validKeys[canon] = true
 		validKeys[config.TargetCloudKey(cfg, t)] = true
-		if salt != "" {
-			validKeys[config.ObfuscatedCloudKey(cfg.Namespace, t.Name, salt)] = true
+		for _, s := range salts {
+			validKeys[config.ObfuscatedCloudKey(cfg.Namespace, t.Name, s)] = true
+		}
+		if ts, ok := state.GetTarget(canon); ok && ts.CloudKey != "" {
+			validKeys[ts.CloudKey] = true
 		}
 	}
 

@@ -14,7 +14,6 @@ import (
 	"github.com/ostamand/castor/internal/storage"
 	"github.com/ostamand/castor/internal/tui"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var (
@@ -60,23 +59,9 @@ func runDiff(cmd *cobra.Command, args []string) error {
 		targetNamespace = diffNamespace
 	}
 
-	if len(cfg.Destinations) == 0 {
-		return fmt.Errorf("no cloud destinations configured")
-	}
-
-	dest := cfg.Destinations[0]
-	if diffDest != "" {
-		found := false
-		for _, d := range cfg.Destinations {
-			if d.Name == diffDest {
-				dest = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("destination '%s' not found in configuration", diffDest)
-		}
+	dest, err := resolveSingleDestination(cfg, diffDest, false)
+	if err != nil {
+		return err
 	}
 
 	prov, err := storage.NewProviderFromConfig(ctx, dest)
@@ -86,23 +71,9 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	defer prov.Close()
 
 	// Resolve secret key
-	secretKey := diffSecretKey
-	if secretKey == "" {
-		secretKey = os.Getenv("CASTOR_AGE_KEY")
-	}
-	if secretKey == "" && cfg.Security.AgePrivateKeyFile != "" {
-		if data, err := os.ReadFile(cfg.Security.AgePrivateKeyFile); err == nil {
-			secretKey = strings.TrimSpace(string(data))
-		}
-	}
-	if secretKey == "" && cfg.Security.Encrypt && !jsonOut {
-		fmt.Print("🔑 Enter Age Secret Key (AGE-SECRET-KEY-1...): ")
-		keyBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err != nil {
-			return fmt.Errorf("failed to read secret key: %w", err)
-		}
-		secretKey = strings.TrimSpace(string(keyBytes))
+	secretKey, err := resolveSecretKey(diffSecretKey, cfg, false, !jsonOut)
+	if err != nil {
+		return err
 	}
 
 	// Filter targets
@@ -133,9 +104,10 @@ func runDiff(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	salts := configSalts(cfg)
 	var results []*engine.TargetDiff
 	for _, target := range targetsToDiff {
-		res, err := engine.CompareTargetWithRemote(ctx, prov, target, targetNamespace, secretKey)
+		res, err := engine.CompareTargetWithRemote(ctx, prov, target, targetNamespace, secretKey, salts...)
 		if err != nil {
 			return fmt.Errorf("diff failed for '%s': %w", target.Name, err)
 		}

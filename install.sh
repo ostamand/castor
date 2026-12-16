@@ -109,21 +109,83 @@ fi
 if [ "$DOWNLOADED" = false ]; then
   echo "Fetching latest release information from GitHub..."
   RELEASE_JSON="$(curl -sSL -H "Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || echo '{}')"
-  TAG_NAME="$(echo "$RELEASE_JSON" | grep '"tag_name":' | head -n1 | cut -d '"' -f 4 || echo '')"
 
   ASSET_NAME="castor-${OS}-${ARCH}"
+  TAG_NAME=""
   DOWNLOAD_URL=""
+  CHECKSUMS_URL=""
 
-  if [ -n "$TAG_NAME" ]; then
-    DOWNLOAD_URL="$(echo "$RELEASE_JSON" | grep "browser_download_url.*${ASSET_NAME}" | head -n1 | cut -d '"' -f 4 || echo '')"
+  if command -v jq >/dev/null 2>&1; then
+    TAG_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty' 2>/dev/null || echo '')"
+    DOWNLOAD_URL="$(printf '%s' "$RELEASE_JSON" | jq -r --arg name "$ASSET_NAME" '.assets[]? | select(.name == $name) | .browser_download_url' 2>/dev/null | head -n1 || echo '')"
+    CHECKSUMS_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[]? | select(.name == "checksums.txt") | .browser_download_url' 2>/dev/null | head -n1 || echo '')"
+  elif command -v python3 >/dev/null 2>&1; then
+    eval "$(printf '%s' "$RELEASE_JSON" | python3 -c '
+import json, shlex, sys
+asset = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+tag = d.get("tag_name") or ""
+dl = ""
+cs = ""
+for a in d.get("assets") or []:
+    if a.get("name") == asset and not dl:
+        dl = a.get("browser_download_url") or ""
+    elif a.get("name") == "checksums.txt" and not cs:
+        cs = a.get("browser_download_url") or ""
+print(f"TAG_NAME={shlex.quote(tag)}")
+print(f"DOWNLOAD_URL={shlex.quote(dl)}")
+print(f"CHECKSUMS_URL={shlex.quote(cs)}")
+' "$ASSET_NAME" 2>/dev/null || true)"
+  else
+    TAG_NAME="$(printf '%s' "$RELEASE_JSON" | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || echo '')"
+    DOWNLOAD_URL="$(printf '%s' "$RELEASE_JSON" | grep -Eo "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"[^\"]+/${ASSET_NAME}\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || echo '')"
+    CHECKSUMS_URL="$(printf '%s' "$RELEASE_JSON" | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+/checksums\.txt"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || echo '')"
   fi
 
   if [ -n "$DOWNLOAD_URL" ]; then
-    echo "Downloading ${TAG_NAME} (${ASSET_NAME})..."
-    if curl -fsSL "$DOWNLOAD_URL" -o "$TARGET_BIN"; then
-      chmod +x "$TARGET_BIN"
-      DOWNLOADED=true
+    # Fail closed: require checksums.txt and a local SHA-256 tool before installing precompiled binary
+    if [ -z "$CHECKSUMS_URL" ]; then
+      echo "Error: Release ${TAG_NAME} is missing checksums.txt; refusing unverified binary download." >&2
+      exit 1
     fi
+    echo "Downloading ${TAG_NAME} (${ASSET_NAME})..."
+    if ! curl -fsSL "$DOWNLOAD_URL" -o "$TARGET_BIN"; then
+      echo "Error: Failed to download ${ASSET_NAME} from ${DOWNLOAD_URL}." >&2
+      exit 1
+    fi
+    CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
+    if ! curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
+      echo "Error: Failed to download checksums.txt from ${CHECKSUMS_URL}; refusing unverified install." >&2
+      exit 1
+    fi
+    EXPECTED_SHA="$(awk -v asset="$ASSET_NAME" '{ sub(/\r$/, ""); f=$2; sub(/^\*/, "", f); if (f == asset) { print tolower($1); exit } }' "$CHECKSUMS_FILE")"
+    if [ -z "$EXPECTED_SHA" ]; then
+      echo "Error: checksums.txt did not contain an entry for ${ASSET_NAME}." >&2
+      exit 1
+    fi
+    ACTUAL_SHA=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(sha256sum "$TARGET_BIN" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(shasum -a 256 "$TARGET_BIN" | awk '{print tolower($1)}')"
+    elif command -v openssl >/dev/null 2>&1; then
+      ACTUAL_SHA="$(openssl dgst -sha256 "$TARGET_BIN" | awk '{print tolower($NF)}')"
+    else
+      echo "Error: No SHA-256 tool (sha256sum, shasum, or openssl) found to verify ${ASSET_NAME}." >&2
+      exit 1
+    fi
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+      echo "Error: SHA-256 checksum mismatch for ${ASSET_NAME}!" >&2
+      echo "  Expected: ${EXPECTED_SHA}" >&2
+      echo "  Actual:   ${ACTUAL_SHA}" >&2
+      exit 1
+    fi
+    echo "✔ Verified SHA-256 checksum (${ACTUAL_SHA:0:12}...)"
+    chmod +x "$TARGET_BIN"
+    DOWNLOADED=true
   fi
 fi
 

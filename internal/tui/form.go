@@ -256,11 +256,11 @@ func ConfirmSecretKeySavedPrompt() (bool, error) {
 func ConflictResolutionPrompt(targetName, conflictDetail string) (int, error) {
 	var choice int
 	err := huh.NewSelect[int]().
-		Title(fmt.Sprintf("Archive already exists for '%s'", targetName)).
+		Title(fmt.Sprintf("Destination already exists for '%s'", targetName)).
 		Description(conflictDetail).
 		Options(
-			huh.NewOption("1. Rename target or use a different namespace", 1),
-			huh.NewOption("2. Overwrite existing cloud archive with latest version", 2),
+			huh.NewOption("1. Restore into a separate '-restored' directory (Safe)", 1),
+			huh.NewOption("2. Overwrite existing local files in destination", 2),
 			huh.NewOption("3. Cancel", 3),
 		).
 		Value(&choice).

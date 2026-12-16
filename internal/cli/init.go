@@ -3,8 +3,11 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -106,12 +109,23 @@ func runInit(cmd *cobra.Command, args []string) error {
 		cfg.Security.AgePublicKeys = []string{pubKey}
 	}
 
+	// Generate a random obfuscation salt so vault hashes cannot be rainbow-tabled
+	// even if the Age public key is shared.
+	if cfg.Security.Encrypt && cfg.Security.ObfuscationSalt == "" {
+		saltBytes := make([]byte, 32)
+		if _, err := rand.Read(saltBytes); err == nil {
+			cfg.Security.ObfuscationSalt = hex.EncodeToString(saltBytes)
+		}
+	}
+
 	if err := config.SaveConfig(configPath, cfg); err != nil {
 		return fmt.Errorf("failed to save configuration: %w", err)
 	}
 
-	// Generate systemd user unit templates on Linux
-	_ = sysinfo.GenerateSystemdUnits("")
+	// Generate systemd user unit templates on Linux only
+	if runtime.GOOS == "linux" {
+		_ = sysinfo.GenerateSystemdUnits("")
+	}
 
 	if secretKey != "" {
 		copiedToClipboard := clipboard.WriteAll(secretKey) == nil

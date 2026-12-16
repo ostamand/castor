@@ -5,14 +5,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/ostamand/castor/internal/config"
 	"github.com/ostamand/castor/internal/engine"
 	"github.com/ostamand/castor/internal/storage"
 	"github.com/ostamand/castor/internal/tui"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var (
@@ -62,23 +60,9 @@ func runCat(cmd *cobra.Command, args []string) error {
 		targetNamespace = catNamespace
 	}
 
-	if len(cfg.Destinations) == 0 {
-		return fmt.Errorf("no cloud destinations configured")
-	}
-
-	dest := cfg.Destinations[0]
-	if catDest != "" {
-		found := false
-		for _, d := range cfg.Destinations {
-			if d.Name == catDest {
-				dest = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("destination '%s' not found in configuration", catDest)
-		}
+	dest, err := resolveSingleDestination(cfg, catDest, false)
+	if err != nil {
+		return err
 	}
 
 	prov, err := storage.NewProviderFromConfig(ctx, dest)
@@ -88,31 +72,9 @@ func runCat(cmd *cobra.Command, args []string) error {
 	defer prov.Close()
 
 	// Resolve secret key
-	secretKey := catSecretKey
-	if secretKey == "" {
-		secretKey = os.Getenv("CASTOR_AGE_KEY")
-	}
-	if secretKey == "" && cfg.Security.AgePrivateKeyFile != "" {
-		if data, err := os.ReadFile(cfg.Security.AgePrivateKeyFile); err == nil {
-			secretKey = strings.TrimSpace(string(data))
-		}
-	}
-	if secretKey == "" && cfg.Security.Encrypt {
-		if catOutFile == "" {
-			fmt.Fprint(os.Stderr, "🔑 Enter Age Secret Key (AGE-SECRET-KEY-1...): ")
-		} else {
-			fmt.Print("🔑 Enter Age Secret Key (AGE-SECRET-KEY-1...): ")
-		}
-		keyBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-		if catOutFile == "" {
-			fmt.Fprintln(os.Stderr)
-		} else {
-			fmt.Println()
-		}
-		if err != nil {
-			return fmt.Errorf("failed to read secret key: %w", err)
-		}
-		secretKey = strings.TrimSpace(string(keyBytes))
+	secretKey, err := resolveSecretKey(catSecretKey, cfg, catOutFile == "", true)
+	if err != nil {
+		return err
 	}
 
 	canonicalKey := config.ResolveCanonicalKey(targetName, targetNamespace, cfg.Targets)
@@ -127,7 +89,7 @@ func runCat(cmd *cobra.Command, args []string) error {
 		destWriter = f
 	}
 
-	header, err := engine.CatFileFromArchive(ctx, prov, canonicalKey, filePath, secretKey, destWriter)
+	header, err := engine.CatFileFromArchive(ctx, prov, canonicalKey, filePath, secretKey, destWriter, configSalts(cfg)...)
 	if err != nil {
 		return err
 	}

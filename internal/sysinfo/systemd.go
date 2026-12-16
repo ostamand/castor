@@ -71,6 +71,7 @@ func GenerateSystemdUnits(castorBinaryPath string) error {
 		}
 	}
 
+	escapedBin := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`).Replace(castorBinaryPath)
 	serviceContent := fmt.Sprintf(`[Unit]
 Description=Castor Cold-Storage Archiver
 ConditionACPower=true
@@ -78,12 +79,13 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=%s push
+Environment=CASTOR_SCHEDULED=1
+ExecStart="%s" push --no-tui
 Nice=19
 IOSchedulingClass=idle
 StandardOutput=journal
 StandardError=journal
-`, castorBinaryPath)
+`, escapedBin)
 
 	timerContent := `[Unit]
 Description=Run Castor Archiver on Schedule

@@ -16,7 +16,6 @@ import (
 	"github.com/ostamand/castor/internal/sysinfo"
 	"github.com/ostamand/castor/internal/tui"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var (
@@ -68,29 +67,18 @@ func runPull(cmd *cobra.Command, args []string) error {
 	}
 
 	// Initialize selected destination provider
-	if len(cfg.Destinations) == 0 {
-		return fmt.Errorf("no cloud destinations configured in config.toml")
+	activeDest, err := resolveSingleDestination(cfg, pullDest, true)
+	if err != nil {
+		return err
 	}
 
-	var activeDest *config.DestinationConfig
-	for _, d := range cfg.Destinations {
-		if pullDest == "" || d.Name == pullDest {
-			activeDest = &d
-			break
-		}
-	}
-	if activeDest == nil {
-		if strings.HasPrefix(pullDest, "/") || strings.HasPrefix(pullDest, "~") || strings.HasPrefix(pullDest, ".") {
-			return fmt.Errorf("'%s' is a local folder path, but '--dest' selects a cloud storage provider from config.toml (e.g. 'google-drive')\n💡 Use '--to %s' to specify the local restore directory", pullDest, pullDest)
-		}
-		return fmt.Errorf("cloud destination '%s' not found in config", pullDest)
-	}
-
-	prov, err := storage.NewProviderFromConfig(ctx, *activeDest)
+	prov, err := storage.NewProviderFromConfig(ctx, activeDest)
 	if err != nil {
 		return fmt.Errorf("failed to connect to provider '%s': %w", activeDest.Name, err)
 	}
 	defer prov.Close()
+
+	salts := configSalts(cfg)
 
 	var selectedTarget string
 	if len(args) > 0 {
@@ -101,11 +89,6 @@ func runPull(cmd *cobra.Command, args []string) error {
 		objects, err := prov.List(ctx, targetNamespace)
 		if err != nil {
 			return fmt.Errorf("failed to list remote archives: %w", err)
-		}
-
-		salt := ""
-		if len(cfg.Security.AgePublicKeys) > 0 {
-			salt = cfg.Security.AgePublicKeys[0]
 		}
 
 		var items []tui.ArchiveItem
@@ -122,11 +105,13 @@ func runPull(cmd *cobra.Command, args []string) error {
 			displayName := cleanKey
 			// If key is in vault/, try to map to human-readable target name from config
 			if strings.Contains(cleanKey, "/vault/") || strings.HasPrefix(cleanKey, "vault/") {
+			targetLoop:
 				for _, t := range cfg.Targets {
-					obfKey := config.ObfuscatedCloudKey(targetNamespace, t.Name, salt)
-					if cleanKey == obfKey {
-						displayName = config.CanonicalCloudKey(targetNamespace, t.Name) + " [vault]"
-						break
+					for _, s := range salts {
+						if cleanKey == config.ObfuscatedCloudKey(targetNamespace, t.Name, s) {
+							displayName = config.CanonicalCloudKey(targetNamespace, t.Name) + " [vault]"
+							break targetLoop
+						}
 					}
 				}
 			}
@@ -160,15 +145,18 @@ func runPull(cmd *cobra.Command, args []string) error {
 
 	// Check if matching target exists in config to determine restore directory
 	var matchedTarget *config.TargetConfig
-	salt := ""
-	if len(cfg.Security.AgePublicKeys) > 0 {
-		salt = cfg.Security.AgePublicKeys[0]
-	}
 	for _, t := range cfg.Targets {
 		tCanon := config.CanonicalCloudKey(targetNamespace, t.Name)
-		tObf := config.ObfuscatedCloudKey(targetNamespace, t.Name, salt)
-		if t.Name == cleanSelected || filepath.Base(t.Name) == cleanSelected || tCanon == cleanSelected || tObf == cleanSelected || tCanon == canonicalKey {
-			matchedTarget = &t
+		matchedObf := false
+		for _, s := range salts {
+			if config.ObfuscatedCloudKey(targetNamespace, t.Name, s) == cleanSelected {
+				matchedObf = true
+				break
+			}
+		}
+		if t.Name == cleanSelected || filepath.Base(t.Name) == cleanSelected || tCanon == cleanSelected || matchedObf || tCanon == canonicalKey {
+			tCopy := t
+			matchedTarget = &tCopy
 			canonicalKey = tCanon
 			break
 		}
@@ -194,37 +182,44 @@ func runPull(cmd *cobra.Command, args []string) error {
 	destPath, _ = filepath.Abs(destPath)
 
 	// Local collision protection
-	if _, err := os.Stat(destPath); err == nil && !pullForce {
+	overwrite := pullForce
+	if _, err := os.Stat(destPath); err == nil && !overwrite {
+		if noTUI || !tui.IsTTY() {
+			return fmt.Errorf("destination directory '%s' already exists (pass --force to overwrite or --to <dir> to restore elsewhere)", destPath)
+		}
 		fmt.Printf("\n⚠️  Destination directory '%s' already exists!\n", destPath)
 		action, err := tui.ConflictResolutionPrompt(path.Base(destPath), "Local directory already exists on disk")
-		if err != nil || action == 3 {
+		if err != nil {
+			return fmt.Errorf("conflict resolution cancelled: %w", err)
+		}
+		if action == 3 {
 			fmt.Println("Restore aborted to protect existing files.")
 			return nil
 		}
 		if action == 1 {
-			destPath = destPath + "-restored"
+			candidate := destPath + "-restored"
+			for idx := 2; ; idx++ {
+				if _, statErr := os.Stat(candidate); os.IsNotExist(statErr) {
+					break
+				}
+				candidate = fmt.Sprintf("%s-restored-%d", destPath, idx)
+			}
+			destPath = candidate
 			fmt.Printf("Restoring to alternate directory: %s\n", destPath)
+		} else if action == 2 {
+			overwrite = true
 		}
 	}
 
-	// Prompt for Age secret key if needed
-	secretKey := pullSecretKey
-	if secretKey == "" {
-		secretKey = os.Getenv("CASTOR_AGE_KEY")
-	}
-	if secretKey == "" && cfg.Security.Encrypt {
-		fmt.Print("🔑 Enter Age Secret Key (AGE-SECRET-KEY-1...): ")
-		keyBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err != nil {
-			return fmt.Errorf("failed to read secret key: %w", err)
-		}
-		secretKey = strings.TrimSpace(string(keyBytes))
+	// Resolve Age secret key (flag -> env -> key file -> interactive prompt)
+	secretKey, err := resolveSecretKey(pullSecretKey, cfg, false, true)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("\n🦫 Castor · Restoring '%s' into '%s'...\n", canonicalKey, destPath)
 
-	res, err := engine.RestoreArchive(ctx, prov, canonicalKey, destPath, secretKey, pullForce)
+	res, err := engine.RestoreArchive(ctx, prov, canonicalKey, destPath, secretKey, overwrite, salts...)
 	if err != nil {
 		return fmt.Errorf("restore failed: %w", err)
 	}

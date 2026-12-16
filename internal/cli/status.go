@@ -125,9 +125,9 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 		var currentFingerprint string
 		if t.Type == "git" {
-			currentFingerprint, _, _ = engine.GitFingerprint(absPath)
+			currentFingerprint, _, _ = engine.GitFingerprintWithExcludes(absPath, engine.ExcludesForTargetType("git", cfg.Rules))
 		} else {
-			currentFingerprint, _, _ = engine.DirectoryFingerprint(absPath, cfg.Rules.Generic.Excludes)
+			currentFingerprint, _, _ = engine.DirectoryFingerprint(absPath, engine.ExcludesForTargetType(t.Type, cfg.Rules))
 		}
 
 		statusBadge := tui.BadgeStatus("UNTRACKED")

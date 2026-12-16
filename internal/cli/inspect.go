@@ -13,7 +13,6 @@ import (
 	"github.com/ostamand/castor/internal/storage"
 	"github.com/ostamand/castor/internal/tui"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var (
@@ -62,23 +61,9 @@ func runInspect(cmd *cobra.Command, args []string) error {
 		targetNamespace = inspectNamespace
 	}
 
-	if len(cfg.Destinations) == 0 {
-		return fmt.Errorf("no cloud destinations configured")
-	}
-
-	dest := cfg.Destinations[0]
-	if inspectDest != "" {
-		found := false
-		for _, d := range cfg.Destinations {
-			if d.Name == inspectDest {
-				dest = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("destination '%s' not found in configuration", inspectDest)
-		}
+	dest, err := resolveSingleDestination(cfg, inspectDest, false)
+	if err != nil {
+		return err
 	}
 
 	prov, err := storage.NewProviderFromConfig(ctx, dest)
@@ -88,28 +73,14 @@ func runInspect(cmd *cobra.Command, args []string) error {
 	defer prov.Close()
 
 	// Resolve secret key
-	secretKey := inspectSecretKey
-	if secretKey == "" {
-		secretKey = os.Getenv("CASTOR_AGE_KEY")
-	}
-	if secretKey == "" && cfg.Security.AgePrivateKeyFile != "" {
-		if data, err := os.ReadFile(cfg.Security.AgePrivateKeyFile); err == nil {
-			secretKey = strings.TrimSpace(string(data))
-		}
-	}
-	if secretKey == "" && cfg.Security.Encrypt && !jsonOut {
-		fmt.Print("🔑 Enter Age Secret Key (AGE-SECRET-KEY-1...): ")
-		keyBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err != nil {
-			return fmt.Errorf("failed to read secret key: %w", err)
-		}
-		secretKey = strings.TrimSpace(string(keyBytes))
+	secretKey, err := resolveSecretKey(inspectSecretKey, cfg, false, !jsonOut)
+	if err != nil {
+		return err
 	}
 
 	canonicalKey := config.ResolveCanonicalKey(targetName, targetNamespace, cfg.Targets)
 
-	entries, meta, err := engine.InspectArchive(ctx, prov, canonicalKey, secretKey, inspectPattern)
+	entries, meta, err := engine.InspectArchive(ctx, prov, canonicalKey, secretKey, inspectPattern, configSalts(cfg)...)
 	if err != nil {
 		return fmt.Errorf("failed to inspect archive '%s': %w", targetName, err)
 	}

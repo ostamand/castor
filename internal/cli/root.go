@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -14,7 +16,19 @@ var (
 	noTUI   bool
 )
 
-var version = "0.1.0"
+// version is overridden at release build time via -ldflags "-X github.com/ostamand/castor/internal/cli.version=..."
+var version = ""
+
+// currentVersion resolves the active CLI version from ldflags first, then Go module build info, falling back to "dev".
+func currentVersion() string {
+	if v := strings.TrimPrefix(strings.TrimSpace(version), "v"); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return "dev"
+}
 
 // RootCmd is the primary CLI command for Castor
 var RootCmd = &cobra.Command{
@@ -25,7 +39,7 @@ Nature's engineer and lodge builder.
 
 Castor protects your code and project workspaces by compressing, encrypting,
 and streaming them directly into cloud storage — keeping your work safe without slowing you down.`,
-	Version: version,
+	Version: currentVersion(),
 }
 
 func init() {

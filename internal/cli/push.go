@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -67,7 +69,8 @@ type targetJob struct {
 }
 
 func runPush(cmd *cobra.Command, args []string) error {
-	ctx := context.Background()
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	runStarted := time.Now().UTC()
 	configPath := cfgPath
 	if configPath == "" {
@@ -160,9 +163,9 @@ func runPush(cmd *cobra.Command, args []string) error {
 
 		var currentFingerprint string
 		if t.Type == "git" {
-			currentFingerprint, _, err = engine.GitFingerprint(absPath)
+			currentFingerprint, _, err = engine.GitFingerprintWithExcludes(absPath, engine.ExcludesForTargetType("git", cfg.Rules))
 		} else {
-			currentFingerprint, _, err = engine.DirectoryFingerprint(absPath, cfg.Rules.Generic.Excludes)
+			currentFingerprint, _, err = engine.DirectoryFingerprint(absPath, engine.ExcludesForTargetType(t.Type, cfg.Rules))
 		}
 		if err != nil {
 			fmt.Printf("✖ Error checking target '%s': %v\n", name, err)
@@ -343,6 +346,9 @@ func runPush(cmd *cobra.Command, args []string) error {
 		go func() {
 			defer wg.Done()
 			for job := range jobsChan {
+				if ctx.Err() != nil {
+					return
+				}
 				jobTarget := job.target
 				jobTarget.Destinations = job.destinationsToStream
 
@@ -365,7 +371,7 @@ func runPush(cmd *cobra.Command, args []string) error {
 						TargetName:    job.name,
 						CanonicalKey:  job.canonicalKey,
 						DestErrors:    map[string]error{"stream": err},
-						StreamedDests: job.destinationsToStream,
+						StreamedDests: nil,
 					}
 				} else {
 					if job.oldCloudKey != "" && job.oldCloudKey != job.cloudKey {
@@ -398,6 +404,7 @@ func runPush(cmd *cobra.Command, args []string) error {
 	// Process results & update state
 	var totalTransferred int64
 	var migratedCount int
+	var failedTargetsCount int
 	var fatalErrors []string
 	var partialWarnings []string
 
@@ -421,6 +428,7 @@ func runPush(cmd *cobra.Command, args []string) error {
 
 		if succeededCount == 0 {
 			// Complete failure: no destination received the backup
+			failedTargetsCount++
 			if len(res.DestErrors) > 0 {
 				for dest, destErr := range res.DestErrors {
 					fatalErrors = append(fatalErrors, fmt.Sprintf("%s (%s): %v", res.TargetName, dest, destErr))
@@ -510,15 +518,19 @@ func runPush(cmd *cobra.Command, args []string) error {
 	if len(fatalErrors) > 0 {
 		sysinfo.SendDesktopAlert("Castor Backup Alert", fmt.Sprintf("Backup completed with %d fatal error(s). Run 'castor status'.", len(fatalErrors)), true)
 
+		syncedTargetsCount := len(changedTargetNames) - failedTargetsCount
+		if syncedTargetsCount < 0 {
+			syncedTargetsCount = 0
+		}
 		allErrors := append(fatalErrors, partialWarnings...)
 		runRecord := config.RunRecord{
 			StartedAt:      runStarted,
 			FinishedAt:     time.Now().UTC(),
 			Trigger:        trigger,
 			TargetsTotal:   len(targetsToProcess),
-			TargetsSynced:  len(changedTargetNames) - len(fatalErrors),
+			TargetsSynced:  syncedTargetsCount,
 			TargetsSkipped: len(targetsToProcess) - len(changedTargetNames),
-			TargetsFailed:  len(fatalErrors),
+			TargetsFailed:  failedTargetsCount,
 			BytesStreamed:  totalTransferred,
 			Errors:         allErrors,
 			Status:         "failed",

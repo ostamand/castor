@@ -49,23 +49,9 @@ func runLs(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
-	if len(cfg.Destinations) == 0 {
-		return fmt.Errorf("no cloud destinations configured in config.toml")
-	}
-
-	dest := cfg.Destinations[0]
-	if lsDest != "" {
-		found := false
-		for _, d := range cfg.Destinations {
-			if d.Name == lsDest {
-				dest = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("destination '%s' not found in config", lsDest)
-		}
+	dest, err := resolveSingleDestination(cfg, lsDest, false)
+	if err != nil {
+		return err
 	}
 
 	prov, err := storage.NewProviderFromConfig(ctx, dest)
@@ -94,10 +80,7 @@ func runLs(cmd *cobra.Command, args []string) error {
 	var rows [][]string
 	var items []tui.ArchiveItem
 
-	salt := ""
-	if len(cfg.Security.AgePublicKeys) > 0 {
-		salt = cfg.Security.AgePublicKeys[0]
-	}
+	salts := configSalts(cfg)
 
 	for _, obj := range objects {
 		if strings.HasSuffix(obj.Name, ".meta.json") || strings.HasSuffix(obj.Name, ".meta.json.age") {
@@ -108,11 +91,16 @@ func runLs(cmd *cobra.Command, args []string) error {
 		targetName := path.Base(cleanKey)
 		for _, t := range cfg.Targets {
 			tKey := config.CanonicalCloudKey(cfg.Namespace, t.Name)
-			obfKey := config.TargetCloudKey(cfg, t)
-			if obfKey == "" && salt != "" {
-				obfKey = config.ObfuscatedCloudKey(cfg.Namespace, t.Name, salt)
+			obfMatched := config.TargetCloudKey(cfg, t) == cleanKey
+			if !obfMatched {
+				for _, s := range salts {
+					if config.ObfuscatedCloudKey(cfg.Namespace, t.Name, s) == cleanKey {
+						obfMatched = true
+						break
+					}
+				}
 			}
-			if tKey == cleanKey || obfKey == cleanKey || (t.Name != "" && (t.Name == targetName || path.Base(t.Name) == targetName)) {
+			if tKey == cleanKey || obfMatched || (t.Name != "" && (t.Name == targetName || path.Base(t.Name) == targetName)) {
 				if t.Name != "" {
 					targetName = t.Name
 				}
