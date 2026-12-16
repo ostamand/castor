@@ -241,10 +241,21 @@ func (g *GDriveProvider) NewWriter(ctx context.Context, objectName string) (io.W
 
 		var uploadErr error
 		if existingID != "" {
-			_, uploadErr = g.service.Files.Update(existingID, nil).
+			updatedFile, err := g.service.Files.Update(existingID, nil).
+				Fields("id, headRevisionId").
 				Media(pr, googleapi.ContentType("application/octet-stream")).
 				Context(ctx).
 				Do()
+			uploadErr = err
+			if uploadErr == nil {
+				headRevID := ""
+				if updatedFile != nil {
+					headRevID = updatedFile.HeadRevisionId
+				}
+				// Best-effort prune of prior file revisions with a bounded timeout so daily
+				// archive overwrites do not accumulate up to 30 days of historical blobs.
+				g.pruneOldRevisions(ctx, existingID, headRevID)
+			}
 		} else {
 			fileMeta := &drive.File{
 				Name:    fileName,
@@ -261,6 +272,56 @@ func (g *GDriveProvider) NewWriter(ctx context.Context, objectName string) (io.W
 	}()
 
 	return &gdriveWriter{pw: pw, doneChan: doneChan}, nil
+}
+
+// pruneOldRevisions best-effort deletes superseded Drive revisions, keeping headRevID and keepForever revisions.
+func (g *GDriveProvider) pruneOldRevisions(ctx context.Context, fileID, headRevID string) {
+	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var allRevs []*drive.Revision
+	pageToken := ""
+	for {
+		if pruneCtx.Err() != nil {
+			return
+		}
+		call := g.service.Revisions.List(fileID).
+			Fields("nextPageToken, revisions(id, keepForever)").
+			Context(pruneCtx)
+		if pageToken != "" {
+			call = call.PageToken(pageToken)
+		}
+		revList, err := call.Do()
+		if err != nil || revList == nil {
+			return
+		}
+		allRevs = append(allRevs, revList.Revisions...)
+		pageToken = revList.NextPageToken
+		if pageToken == "" {
+			break
+		}
+	}
+
+	if len(allRevs) <= 1 {
+		return
+	}
+
+	// If headRevID wasn't returned by Update, preserve the last listed revision as a safe fallback.
+	if headRevID == "" {
+		if last := allRevs[len(allRevs)-1]; last != nil {
+			headRevID = last.Id
+		}
+	}
+
+	for _, rev := range allRevs {
+		if pruneCtx.Err() != nil {
+			return
+		}
+		if rev == nil || rev.Id == "" || rev.Id == headRevID || rev.KeepForever {
+			continue
+		}
+		_ = g.service.Revisions.Delete(fileID, rev.Id).Context(pruneCtx).Do()
+	}
 }
 
 // NewReader downloads an object stream from Google Drive

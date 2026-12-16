@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -87,7 +88,30 @@ func SaveDropboxCredentials(path string, token *oauth2.Token, appKey string) err
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".dropbox-creds.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // LoadDropboxCredentials reads stored Dropbox credentials
@@ -125,7 +149,14 @@ func GetDropboxClient(ctx context.Context) (*http.Client, error) {
 		Endpoint:     dropboxEndpoint,
 	}
 
-	tokenSource := conf.TokenSource(ctx, &creds.Token)
+	baseSource := conf.TokenSource(ctx, &creds.Token)
+	tokenSource := &persistingTokenSource{
+		src:     baseSource,
+		lastTok: creds.Token.AccessToken,
+		saveFn: func(t *oauth2.Token) error {
+			return SaveDropboxCredentials(credsPath, t, appKey)
+		},
+	}
 	return oauth2.NewClient(ctx, tokenSource), nil
 }
 
@@ -156,6 +187,11 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 		return nil, fmt.Errorf("failed to generate PKCE challenge: %w", err)
 	}
 
+	state, err := generateOAuthState()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate OAuth state: %w", err)
+	}
+
 	if manual {
 		conf := &oauth2.Config{
 			ClientID:     appKey,
@@ -169,7 +205,7 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 		}
 
 		authURL := conf.AuthCodeURL(
-			"castor-dropbox-state",
+			state,
 			oauth2.SetAuthURLParam("code_challenge", challenge),
 			oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 			oauth2.SetAuthURLParam("token_access_type", "offline"),
@@ -234,7 +270,7 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 	}
 
 	authURL := conf.AuthCodeURL(
-		"castor-dropbox-state",
+		state,
 		oauth2.SetAuthURLParam("code_challenge", challenge),
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		oauth2.SetAuthURLParam("token_access_type", "offline"),
@@ -245,6 +281,11 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		gotState := r.URL.Query().Get("state")
+		if subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+			http.Error(w, "Invalid OAuth state parameter", http.StatusBadRequest)
+			return
+		}
 		code := r.URL.Query().Get("code")
 		if code == "" {
 			errStr := r.URL.Query().Get("error_description")
@@ -252,7 +293,10 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 				errStr = "missing authorization code"
 			}
 			http.Error(w, errStr, http.StatusBadRequest)
-			errChan <- fmt.Errorf("dropbox auth error: %s", errStr)
+			select {
+			case errChan <- fmt.Errorf("dropbox auth error: %s", errStr):
+			default:
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
@@ -260,10 +304,18 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 			<h2>🦫 Castor Authorization Successful!</h2>
 			<p>Dropbox connected successfully. You may now close this browser tab and return to your terminal.</p>
 		</body></html>`)
-		codeChan <- code
+		select {
+		case codeChan <- code:
+		default:
+		}
 	})
 
 	srv := &http.Server{Handler: mux}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 	go func() {
 		_ = srv.Serve(listener)
 	}()
@@ -283,12 +335,22 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 			if input != "" {
 				if strings.Contains(input, "code=") {
 					if u, err := url.Parse(input); err == nil {
+						if gotState := u.Query().Get("state"); gotState != "" && subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+							select {
+							case errChan <- fmt.Errorf("dropbox OAuth state mismatch in pasted URL"):
+							default:
+							}
+							return
+						}
 						if c := u.Query().Get("code"); c != "" {
 							input = c
 						}
 					}
 				}
-				codeChan <- input
+				select {
+				case codeChan <- input:
+				default:
+				}
 			}
 		}
 	}()
@@ -310,6 +372,8 @@ func DropboxLogin(ctx context.Context, appKey string, manual bool) (*oauth2.Toke
 		return token, nil
 	case err := <-errChan:
 		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-time.After(3 * time.Minute):
 		return nil, fmt.Errorf("dropbox authentication timed out after 3 minutes")
 	}

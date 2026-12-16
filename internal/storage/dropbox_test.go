@@ -330,3 +330,198 @@ func TestDropboxListFolderEmptyOrNotFound(t *testing.T) {
 		t.Fatalf("expected 0 items, got %d", len(items))
 	}
 }
+
+func TestDropboxListFilePrefixFallback(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/files/list_folder" {
+			http.NotFound(w, r)
+			return
+		}
+		var args struct {
+			Path      string `json:"path"`
+			Recursive bool   `json:"recursive"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&args)
+
+		switch args.Path {
+		case "/CastorLodge/workstation/vault/a1b2c3d4":
+			// File prefix is not a folder -> Dropbox returns 409
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error": {".tag": "path", "path": {".tag": "not_found"}}}`))
+		case "/CastorLodge/workstation/vault":
+			if args.Recursive {
+				t.Errorf("expected non-recursive parent folder list")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"entries": [
+					{
+						".tag": "file",
+						"name": "a1b2c3d4.tar.zst.age",
+						"path_display": "/CastorLodge/workstation/vault/a1b2c3d4.tar.zst.age",
+						"size": 4096,
+						"server_modified": "2026-09-07T12:00:00Z"
+					},
+					{
+						".tag": "file",
+						"name": "a1b2c3d4.meta.json.age",
+						"path_display": "/CastorLodge/workstation/vault/a1b2c3d4.meta.json.age",
+						"size": 512,
+						"server_modified": "2026-09-07T12:00:00Z"
+					},
+					{
+						".tag": "file",
+						"name": "deadbeef.tar.zst.age",
+						"path_display": "/CastorLodge/workstation/vault/deadbeef.tar.zst.age",
+						"size": 8192,
+						"server_modified": "2026-09-07T12:00:00Z"
+					}
+				],
+				"has_more": false
+			}`))
+		default:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error": "path/not_found"}`))
+		}
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	provider := NewDropboxProvider("test-dbx", "CastorLodge", ts.Client())
+	provider.apiURL = ts.URL
+	provider.contentURL = ts.URL
+
+	items, err := provider.List(ctx, "workstation/vault/a1b2c3d4")
+	if err != nil {
+		t.Fatalf("List with file prefix failed: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 matching objects (archive + meta), got %d: %+v", len(items), items)
+	}
+	if items[0].Name != "workstation/vault/a1b2c3d4.tar.zst.age" || items[1].Name != "workstation/vault/a1b2c3d4.meta.json.age" {
+		t.Fatalf("unexpected objects returned: %+v", items)
+	}
+}
+
+func TestDropboxRetryOnTransient429And503(t *testing.T) {
+	var attempts int
+	var mu sync.Mutex
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		cur := attempts
+		mu.Unlock()
+
+		if cur == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`rate limited`))
+			return
+		}
+		if cur == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`transient error`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name": "ok"}`))
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	provider := NewDropboxProvider("test-dbx", "CastorLodge", ts.Client())
+	provider.apiURL = ts.URL
+	provider.contentURL = ts.URL
+
+	w, err := provider.NewWriter(ctx, "workstation/retry.tar.zst.age")
+	if err != nil {
+		t.Fatalf("NewWriter failed: %v", err)
+	}
+	if _, err := w.Write([]byte("payload")); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed after retries: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts (429, 503, 200), got %d", attempts)
+	}
+}
+
+func TestDropboxListFolderShadowingAndBoundaryFilter(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var args struct {
+			Path      string `json:"path"`
+			Recursive bool   `json:"recursive"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&args)
+
+		switch args.Path {
+		case "/CastorLodge/workstation/foo":
+			// Folder "foo" exists with nested target "foo/bar"
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"entries": [
+					{
+						".tag": "file",
+						"name": "bar.tar.zst.age",
+						"path_display": "/CastorLodge/workstation/foo/bar.tar.zst.age",
+						"size": 100,
+						"server_modified": "2026-09-07T12:00:00Z"
+					}
+				],
+				"has_more": false
+			}`))
+		case "/CastorLodge/workstation":
+			// Parent has BOTH sibling "foo.tar.zst.age" AND unrelated "foobar.tar.zst.age"
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"entries": [
+					{
+						".tag": "file",
+						"name": "foo.tar.zst.age",
+						"path_display": "/CastorLodge/workstation/foo.tar.zst.age",
+						"size": 200,
+						"server_modified": "2026-09-07T12:00:00Z"
+					},
+					{
+						".tag": "file",
+						"name": "foobar.tar.zst.age",
+						"path_display": "/CastorLodge/workstation/foobar.tar.zst.age",
+						"size": 300,
+						"server_modified": "2026-09-07T12:00:00Z"
+					}
+				],
+				"has_more": false
+			}`))
+		default:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error": {".tag": "path", "path": {".tag": "not_found"}}}`))
+		}
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	provider := NewDropboxProvider("test-dbx", "CastorLodge", ts.Client())
+	provider.apiURL = ts.URL
+	provider.contentURL = ts.URL
+
+	items, err := provider.List(ctx, "workstation/foo")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+
+	names := make(map[string]bool)
+	for _, it := range items {
+		names[it.Name] = true
+	}
+	if !names["workstation/foo/bar.tar.zst.age"] {
+		t.Errorf("expected nested foo/bar archive, got %+v", items)
+	}
+	if !names["workstation/foo.tar.zst.age"] {
+		t.Errorf("expected shadowed sibling foo.tar.zst.age, got %+v", items)
+	}
+	if names["workstation/foobar.tar.zst.age"] {
+		t.Errorf("prefix boundary violated: 'foo' matched unrelated 'foobar.tar.zst.age'")
+	}
+}

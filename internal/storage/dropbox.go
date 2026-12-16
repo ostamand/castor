@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,19 +112,20 @@ func (w *dropboxWriter) flushChunk(chunk []byte) error {
 		}
 		argsJSON, _ := json.Marshal(startArgs{Close: false})
 
-		req, err := http.NewRequestWithContext(
-			w.ctx,
-			http.MethodPost,
-			w.provider.contentURL+"/files/upload_session/start",
-			bytes.NewReader(chunk),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create upload_session/start request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Dropbox-API-Arg", string(argsJSON))
-
-		resp, err := w.provider.client.Do(req)
+		resp, err := w.provider.doWithRetry(w.ctx, true, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(
+				w.ctx,
+				http.MethodPost,
+				w.provider.contentURL+"/files/upload_session/start",
+				bytes.NewReader(chunk),
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create upload_session/start request: %w", err)
+			}
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("Dropbox-API-Arg", string(argsJSON))
+			return req, nil
+		})
 		if err != nil {
 			return fmt.Errorf("upload_session/start failed: %w", err)
 		}
@@ -159,19 +161,21 @@ func (w *dropboxWriter) flushChunk(chunk []byte) error {
 		Close:  false,
 	})
 
-	req, err := http.NewRequestWithContext(
-		w.ctx,
-		http.MethodPost,
-		w.provider.contentURL+"/files/upload_session/append_v2",
-		bytes.NewReader(chunk),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create upload_session/append request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Dropbox-API-Arg", string(argsJSON))
-
-	resp, err := w.provider.client.Do(req)
+	// append_v2 is stateful (offset-checked): retry only on HTTP 429 rate limits, not 5xx/network errors
+	resp, err := w.provider.doWithRetry(w.ctx, false, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			w.ctx,
+			http.MethodPost,
+			w.provider.contentURL+"/files/upload_session/append_v2",
+			bytes.NewReader(chunk),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create upload_session/append request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Dropbox-API-Arg", string(argsJSON))
+		return req, nil
+	})
 	if err != nil {
 		return fmt.Errorf("upload_session/append failed: %w", err)
 	}
@@ -221,19 +225,20 @@ func (w *dropboxWriter) Close() error {
 			Mute:       false,
 		})
 
-		req, err := http.NewRequestWithContext(
-			w.ctx,
-			http.MethodPost,
-			w.provider.contentURL+"/files/upload",
-			bytes.NewReader(remaining),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create upload request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Dropbox-API-Arg", string(argsJSON))
-
-		resp, err := w.provider.client.Do(req)
+		resp, err := w.provider.doWithRetry(w.ctx, true, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(
+				w.ctx,
+				http.MethodPost,
+				w.provider.contentURL+"/files/upload",
+				bytes.NewReader(remaining),
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create upload request: %w", err)
+			}
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("Dropbox-API-Arg", string(argsJSON))
+			return req, nil
+		})
 		if err != nil {
 			return fmt.Errorf("upload failed: %w", err)
 		}
@@ -272,19 +277,21 @@ func (w *dropboxWriter) Close() error {
 		},
 	})
 
-	req, err := http.NewRequestWithContext(
-		w.ctx,
-		http.MethodPost,
-		w.provider.contentURL+"/files/upload_session/finish",
-		bytes.NewReader(remaining),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create upload_session/finish request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Dropbox-API-Arg", string(argsJSON))
-
-	resp, err := w.provider.client.Do(req)
+	// upload_session/finish is stateful: retry only on HTTP 429 rate limits
+	resp, err := w.provider.doWithRetry(w.ctx, false, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			w.ctx,
+			http.MethodPost,
+			w.provider.contentURL+"/files/upload_session/finish",
+			bytes.NewReader(remaining),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create upload_session/finish request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Dropbox-API-Arg", string(argsJSON))
+		return req, nil
+	})
 	if err != nil {
 		return fmt.Errorf("upload_session/finish failed: %w", err)
 	}
@@ -318,18 +325,19 @@ func (d *DropboxProvider) NewReader(ctx context.Context, objectName string) (io.
 	}
 	argsJSON, _ := json.Marshal(downloadArgs{Path: targetPath})
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		d.contentURL+"/files/download",
-		nil,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create download request: %w", err)
-	}
-	req.Header.Set("Dropbox-API-Arg", string(argsJSON))
-
-	resp, err := d.client.Do(req)
+	resp, err := d.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			d.contentURL+"/files/download",
+			nil,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create download request: %w", err)
+		}
+		req.Header.Set("Dropbox-API-Arg", string(argsJSON))
+		return req, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("download request failed: %w", err)
 	}
@@ -348,98 +356,220 @@ func (d *DropboxProvider) NewReader(ctx context.Context, objectName string) (io.
 	return resp.Body, nil
 }
 
-// List returns objects inside the Castor root hierarchy matching prefix
-func (d *DropboxProvider) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	folderPath := d.listFolderPath(prefix)
+// parseRetryAfter parses an HTTP Retry-After header (seconds or HTTP-date), clamped to maxDelay.
+func parseRetryAfter(val string, maxDelay time.Duration) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxDelay {
+			d = maxDelay
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0, false
+		}
+		if d > maxDelay {
+			d = maxDelay
+		}
+		return d, true
+	}
+	return 0, false
+}
 
+// doWithRetry executes an HTTP request with capped exponential backoff.
+// Always retries HTTP 429; retries 5xx and transient transport errors only when retryTransient is true
+// (so stateful operations like upload_session/append_v2 or move_v2 are never duplicated blindly).
+func (d *DropboxProvider) doWithRetry(ctx context.Context, retryTransient bool, reqFactory func() (*http.Request, error)) (*http.Response, error) {
+	const (
+		maxAttempts = 4
+		maxBackoff  = 30 * time.Second
+	)
+	backoff := 250 * time.Millisecond
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := reqFactory()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := d.client.Do(req)
+		if err != nil {
+			if !retryTransient || ctx.Err() != nil || attempt == maxAttempts-1 {
+				return nil, err
+			}
+			sleepDelay := backoff
+			timer := time.NewTimer(sleepDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		is429 := resp.StatusCode == http.StatusTooManyRequests
+		is5xx := resp.StatusCode >= 500 && resp.StatusCode < 600
+		if !is429 && (!retryTransient || !is5xx) {
+			return resp, nil
+		}
+		if attempt == maxAttempts-1 {
+			return resp, nil
+		}
+
+		sleepDelay := backoff
+		if raDelay, ok := parseRetryAfter(resp.Header.Get("Retry-After"), maxBackoff); ok {
+			sleepDelay = raDelay
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+
+		timer := time.NewTimer(sleepDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+	return nil, ctx.Err()
+}
+
+// List returns objects inside the Castor root hierarchy matching prefix.
+// Supports folder prefixes (e.g. "workstation"), file prefixes (e.g. "workstation/vault/a1b2c3d4"),
+// and cases where a folder and sibling file share the same prefix (e.g. "ns/foo/" and "ns/foo.tar.zst.age").
+func (d *DropboxProvider) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	cleanPrefix := strings.Trim(prefix, "/")
+	folderPath := d.listFolderPath(cleanPrefix)
+
+	entries, found, err := d.listFolderEntries(ctx, folderPath, true)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []ObjectInfo
+	if found {
+		results = append(results, d.entriesToObjectInfos(entries, "")...)
+	}
+
+	// If cleanPrefix is non-empty, also check the parent folder non-recursively for
+	// sibling files matching cleanPrefix (handles both file prefixes where folderPath
+	// returned 409 AND folder shadowing where ns/foo/ coexists with ns/foo.tar.zst.age).
+	if cleanPrefix != "" {
+		parentPrefix := path.Dir(cleanPrefix)
+		if parentPrefix == "." {
+			parentPrefix = ""
+		}
+		parentFolder := d.listFolderPath(parentPrefix)
+		parentEntries, parentFound, err := d.listFolderEntries(ctx, parentFolder, false)
+		if err != nil {
+			if found {
+				return results, nil
+			}
+			return nil, err
+		}
+		if parentFound {
+			siblingMatches := d.entriesToObjectInfos(parentEntries, cleanPrefix)
+			if len(results) == 0 {
+				results = siblingMatches
+			} else if len(siblingMatches) > 0 {
+				seen := make(map[string]bool, len(results))
+				for _, r := range results {
+					seen[r.Name] = true
+				}
+				for _, m := range siblingMatches {
+					if !seen[m.Name] {
+						results = append(results, m)
+					}
+				}
+			}
+		}
+	}
+
+	if results == nil {
+		return []ObjectInfo{}, nil
+	}
+	return results, nil
+}
+
+type dropboxEntryItem struct {
+	Tag            string `json:".tag"`
+	Name           string `json:"name"`
+	PathDisplay    string `json:"path_display"`
+	Size           int64  `json:"size"`
+	ServerModified string `json:"server_modified"`
+}
+
+func (d *DropboxProvider) listFolderEntries(ctx context.Context, folderPath string, recursive bool) ([]dropboxEntryItem, bool, error) {
 	type listFolderArgs struct {
 		Path      string `json:"path"`
 		Recursive bool   `json:"recursive"`
 	}
-	type entryItem struct {
-		Tag            string `json:".tag"`
-		Name           string `json:"name"`
-		PathDisplay    string `json:"path_display"`
-		Size           int64  `json:"size"`
-		ServerModified string `json:"server_modified"`
-	}
 	type listFolderResponse struct {
-		Entries []entryItem `json:"entries"`
-		Cursor  string      `json:"cursor"`
-		HasMore bool        `json:"has_more"`
+		Entries []dropboxEntryItem `json:"entries"`
+		Cursor  string             `json:"cursor"`
+		HasMore bool               `json:"has_more"`
 	}
 
 	reqBody, _ := json.Marshal(listFolderArgs{
 		Path:      folderPath,
-		Recursive: true,
+		Recursive: recursive,
 	})
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		d.apiURL+"/files/list_folder",
-		bytes.NewReader(reqBody),
-	)
+	resp, err := d.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			d.apiURL+"/files/list_folder",
+			bytes.NewReader(reqBody),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create list_folder request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create list_folder request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("list_folder request failed: %w", err)
+		return nil, false, fmt.Errorf("list_folder request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// If the folder does not exist yet, return empty list cleanly
+	// Drain body on HTTP 409 and distinguish path not_found/not_folder from other conflict errors
 	if resp.StatusCode == http.StatusConflict {
-		return []ObjectInfo{}, nil
+		body, _ := io.ReadAll(resp.Body)
+		bodyStr := string(body)
+		if strings.Contains(bodyStr, "not_found") || strings.Contains(bodyStr, "not_folder") || bodyStr == "" {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("list_folder returned HTTP 409: %s", bodyStr)
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("list_folder returned HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, false, fmt.Errorf("list_folder returned HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var listRes listFolderResponse
 	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
-		return nil, fmt.Errorf("failed to parse list_folder response: %w", err)
+		return nil, false, fmt.Errorf("failed to parse list_folder response: %w", err)
 	}
 
-	var results []ObjectInfo
-	stripRoot := "/" + strings.Trim(d.folderPath, "/")
-	if stripRoot == "/" {
-		stripRoot = ""
-	}
-
-	addEntries := func(entries []entryItem) {
-		for _, e := range entries {
-			if e.Tag != "file" {
-				continue
-			}
-			objName := e.PathDisplay
-			if stripRoot != "" && strings.HasPrefix(objName, stripRoot) {
-				objName = strings.TrimPrefix(objName, stripRoot)
-			}
-			objName = strings.TrimPrefix(objName, "/")
-
-			var updated time.Time
-			if e.ServerModified != "" {
-				parsed, err := time.Parse(time.RFC3339, e.ServerModified)
-				if err == nil {
-					updated = parsed
-				}
-			}
-
-			results = append(results, ObjectInfo{
-				Name:         objName,
-				Size:         e.Size,
-				Updated:      updated,
-				StorageClass: "STANDARD",
-			})
-		}
-	}
-
-	addEntries(listRes.Entries)
+	allEntries := append([]dropboxEntryItem(nil), listRes.Entries...)
 
 	// Handle pagination if more pages exist
 	for listRes.HasMore {
@@ -448,40 +578,91 @@ func (d *DropboxProvider) List(ctx context.Context, prefix string) ([]ObjectInfo
 		}
 		contBody, _ := json.Marshal(continueArgs{Cursor: listRes.Cursor})
 
-		contReq, err := http.NewRequestWithContext(
-			ctx,
-			http.MethodPost,
-			d.apiURL+"/files/list_folder/continue",
-			bytes.NewReader(contBody),
-		)
+		contResp, err := d.doWithRetry(ctx, true, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(
+				ctx,
+				http.MethodPost,
+				d.apiURL+"/files/list_folder/continue",
+				bytes.NewReader(contBody),
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create list_folder/continue request: %w", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to create list_folder/continue request: %w", err)
-		}
-		contReq.Header.Set("Content-Type", "application/json")
-
-		contResp, err := d.client.Do(contReq)
-		if err != nil {
-			return nil, fmt.Errorf("list_folder/continue request failed: %w", err)
+			return nil, false, fmt.Errorf("list_folder/continue request failed: %w", err)
 		}
 
 		if contResp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(contResp.Body)
 			contResp.Body.Close()
-			return nil, fmt.Errorf("list_folder/continue returned HTTP %d: %s", contResp.StatusCode, string(body))
+			return nil, false, fmt.Errorf("list_folder/continue returned HTTP %d: %s", contResp.StatusCode, string(body))
 		}
 
 		var contRes listFolderResponse
 		err = json.NewDecoder(contResp.Body).Decode(&contRes)
 		contResp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse list_folder/continue response: %w", err)
+			return nil, false, fmt.Errorf("failed to parse list_folder/continue response: %w", err)
 		}
 
-		addEntries(contRes.Entries)
+		allEntries = append(allEntries, contRes.Entries...)
 		listRes = contRes
 	}
 
-	return results, nil
+	return allEntries, true, nil
+}
+
+func (d *DropboxProvider) entriesToObjectInfos(entries []dropboxEntryItem, filterPrefix string) []ObjectInfo {
+	var results []ObjectInfo
+	stripRoot := "/" + strings.Trim(d.folderPath, "/")
+	if stripRoot == "/" {
+		stripRoot = ""
+	}
+	stripRootLower := strings.ToLower(stripRoot)
+	filterLower := strings.ToLower(filterPrefix)
+
+	for _, e := range entries {
+		if e.Tag != "file" {
+			continue
+		}
+		objName := e.PathDisplay
+		if stripRoot != "" && len(objName) > len(stripRoot) && objName[len(stripRoot)] == '/' &&
+			strings.EqualFold(objName[:len(stripRoot)], stripRootLower) {
+			objName = objName[len(stripRoot)+1:]
+		} else {
+			objName = strings.TrimPrefix(objName, "/")
+		}
+
+		if filterLower != "" {
+			objLower := strings.ToLower(objName)
+			// Match exact name, extension-delimited archive/meta files (<prefix>.tar.*, <prefix>.meta.*),
+			// or nested paths (<prefix>/...) to prevent "work" from matching "workstation.tar.zst.age".
+			if objLower != filterLower &&
+				!strings.HasPrefix(objLower, filterLower+".") &&
+				!strings.HasPrefix(objLower, filterLower+"/") {
+				continue
+			}
+		}
+
+		var updated time.Time
+		if e.ServerModified != "" {
+			if parsed, err := time.Parse(time.RFC3339, e.ServerModified); err == nil {
+				updated = parsed
+			}
+		}
+
+		results = append(results, ObjectInfo{
+			Name:         objName,
+			Size:         e.Size,
+			Updated:      updated,
+			StorageClass: "STANDARD",
+		})
+	}
+
+	return results
 }
 
 // Delete removes an object from Dropbox
@@ -493,18 +674,19 @@ func (d *DropboxProvider) Delete(ctx context.Context, objectName string) error {
 	}
 	bodyJSON, _ := json.Marshal(deleteArgs{Path: targetPath})
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		d.apiURL+"/files/delete_v2",
-		bytes.NewReader(bodyJSON),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create delete request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.client.Do(req)
+	resp, err := d.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			d.apiURL+"/files/delete_v2",
+			bytes.NewReader(bodyJSON),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create delete request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return fmt.Errorf("delete request failed: %w", err)
 	}
@@ -539,18 +721,20 @@ func (d *DropboxProvider) Move(ctx context.Context, oldName, newName string) err
 		Autorename: false,
 	})
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		d.apiURL+"/files/move_v2",
-		bytes.NewReader(bodyJSON),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create move request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.client.Do(req)
+	// move_v2 is stateful: retry only on HTTP 429 rate limits
+	resp, err := d.doWithRetry(ctx, false, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			d.apiURL+"/files/move_v2",
+			bytes.NewReader(bodyJSON),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create move request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return fmt.Errorf("move request failed from '%s' to '%s': %w", oldName, newName, err)
 	}

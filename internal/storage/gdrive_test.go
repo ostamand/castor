@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
 )
 
@@ -229,5 +230,68 @@ func TestGDriveNoFolderCreationOnReadOrDelete(t *testing.T) {
 
 	if vaultExists {
 		t.Errorf("expected empty vault folder to be pruned after deleting its only file")
+	}
+}
+
+func TestGDrivePruneOldRevisions(t *testing.T) {
+	var mu sync.Mutex
+	deletedRevs := make(map[string]bool)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/revisions") {
+			if r.URL.Query().Get("pageToken") == "" {
+				_, _ = w.Write([]byte(`{
+					"nextPageToken": "page2",
+					"revisions": [
+						{"id": "rev-1", "keepForever": false},
+						{"id": "rev-pinned", "keepForever": true}
+					]
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"revisions": [
+					{"id": "rev-2", "keepForever": false},
+					{"id": "rev-head", "keepForever": false}
+				]
+			}`))
+			return
+		}
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/revisions/") {
+			parts := strings.Split(r.URL.Path, "/")
+			revID := parts[len(parts)-1]
+			mu.Lock()
+			deletedRevs[revID] = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	srv, err := drive.NewService(ctx, option.WithEndpoint(ts.URL), option.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("drive.NewService failed: %v", err)
+	}
+	prov := &GDriveProvider{
+		name:    "test-gdrive",
+		service: srv,
+	}
+
+	prov.pruneOldRevisions(ctx, "file-123", "rev-head")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !deletedRevs["rev-1"] || !deletedRevs["rev-2"] {
+		t.Errorf("expected rev-1 and rev-2 to be pruned, got deleted=%v", deletedRevs)
+	}
+	if deletedRevs["rev-head"] {
+		t.Errorf("head revision rev-head must NOT be deleted")
+	}
+	if deletedRevs["rev-pinned"] {
+		t.Errorf("keepForever revision rev-pinned must NOT be deleted")
 	}
 }

@@ -68,3 +68,63 @@ func TestAuthCredentialsLifecycle(t *testing.T) {
 	}
 	_ = credsFile
 }
+
+type staticTokenSource struct {
+	tok *oauth2.Token
+}
+
+func (s *staticTokenSource) Token() (*oauth2.Token, error) {
+	return s.tok, nil
+}
+
+func TestOAuthStateAndPersistingTokenSource(t *testing.T) {
+	s1, err := generateOAuthState()
+	if err != nil {
+		t.Fatalf("generateOAuthState failed: %v", err)
+	}
+	s2, err := generateOAuthState()
+	if err != nil {
+		t.Fatalf("generateOAuthState failed: %v", err)
+	}
+	if len(s1) < 24 || s1 == s2 {
+		t.Fatalf("expected distinct high-entropy OAuth states, got %q and %q", s1, s2)
+	}
+
+	savedCount := 0
+	var savedTok string
+	inner := &staticTokenSource{tok: &oauth2.Token{AccessToken: "tok-1"}}
+	pts := &persistingTokenSource{
+		src:     inner,
+		lastTok: "tok-0",
+		saveFn: func(tok *oauth2.Token) error {
+			savedCount++
+			savedTok = tok.AccessToken
+			return nil
+		},
+	}
+
+	// First call observes changed token -> persists once
+	if _, err := pts.Token(); err != nil {
+		t.Fatal(err)
+	}
+	if savedCount != 1 || savedTok != "tok-1" {
+		t.Fatalf("expected 1 save of tok-1, got count=%d tok=%q", savedCount, savedTok)
+	}
+
+	// Second call with same token -> does not rewrite disk
+	if _, err := pts.Token(); err != nil {
+		t.Fatal(err)
+	}
+	if savedCount != 1 {
+		t.Fatalf("expected no duplicate save for unchanged token, got count=%d", savedCount)
+	}
+
+	// Rotated token -> persists again
+	inner.tok = &oauth2.Token{AccessToken: "tok-2"}
+	if _, err := pts.Token(); err != nil {
+		t.Fatal(err)
+	}
+	if savedCount != 2 || savedTok != "tok-2" {
+		t.Fatalf("expected 2nd save of tok-2, got count=%d tok=%q", savedCount, savedTok)
+	}
+}

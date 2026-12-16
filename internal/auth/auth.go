@@ -2,6 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/ostamand/castor/internal/config"
@@ -72,6 +76,42 @@ type StoredCredentials struct {
 	ClientSecret string `json:"client_secret,omitempty"`
 }
 
+// generateOAuthState returns a cryptographically random URL-safe state parameter.
+func generateOAuthState() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// persistingTokenSource wraps an oauth2.TokenSource and persists refreshed tokens to disk.
+type persistingTokenSource struct {
+	mu      sync.Mutex
+	src     oauth2.TokenSource
+	lastTok string
+	saveFn  func(*oauth2.Token) error
+}
+
+func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tok, err := p.src.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok.AccessToken != "" && tok.AccessToken != p.lastTok {
+		if p.saveFn != nil {
+			if err := p.saveFn(tok); err == nil {
+				p.lastTok = tok.AccessToken
+			}
+		} else {
+			p.lastTok = tok.AccessToken
+		}
+	}
+	return tok, nil
+}
+
 // GetGoogleClientOptions returns ClientOptions using stored OAuth token for Google Drive if present
 func GetGoogleClientOptions(ctx context.Context) ([]option.ClientOption, error) {
 	credsPath := config.DefaultCredentialsPath()
@@ -93,7 +133,14 @@ func GetGoogleClientOptions(ctx context.Context) ([]option.ClientOption, error) 
 		conf.ClientSecret = creds.ClientSecret
 	}
 
-	tokenSource := conf.TokenSource(ctx, &creds.Token)
+	baseSource := conf.TokenSource(ctx, &creds.Token)
+	tokenSource := &persistingTokenSource{
+		src:     baseSource,
+		lastTok: creds.Token.AccessToken,
+		saveFn: func(t *oauth2.Token) error {
+			return SaveCredentials(credsPath, t, conf.ClientID, conf.ClientSecret)
+		},
+	}
 	return []option.ClientOption{option.WithTokenSource(tokenSource)}, nil
 }
 
@@ -111,7 +158,30 @@ func SaveCredentials(path string, token *oauth2.Token, clientID, clientSecret st
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".credentials.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // SaveToken persists an OAuth token to ~/.config/castor/credentials.json with mode 0600
@@ -174,17 +244,40 @@ func Login(ctx context.Context, scopes ...string) (*oauth2.Token, error) {
 	}
 	conf.RedirectURL = redirectURL
 
-	authURL := conf.AuthCodeURL("castor-state", oauth2.AccessTypeOffline, oauth2.ApprovalForce)
+	state, err := generateOAuthState()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate OAuth state: %w", err)
+	}
+	verifier, challenge, err := generatePKCE()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate PKCE challenge: %w", err)
+	}
 
-	codeChan := make(chan string)
-	errChan := make(chan error)
+	authURL := conf.AuthCodeURL(
+		state,
+		oauth2.AccessTypeOffline,
+		oauth2.ApprovalForce,
+		oauth2.SetAuthURLParam("code_challenge", challenge),
+		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
+	)
+
+	codeChan := make(chan string, 1)
+	errChan := make(chan error, 1)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		gotState := r.URL.Query().Get("state")
+		if subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+			http.Error(w, "Invalid OAuth state parameter", http.StatusBadRequest)
+			return
+		}
 		code := r.URL.Query().Get("code")
 		if code == "" {
 			http.Error(w, "Authorization code missing", http.StatusBadRequest)
-			errChan <- fmt.Errorf("missing authorization code")
+			select {
+			case errChan <- fmt.Errorf("missing authorization code"):
+			default:
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
@@ -192,10 +285,18 @@ func Login(ctx context.Context, scopes ...string) (*oauth2.Token, error) {
 			<h2>🦫 Castor Authorization Successful!</h2>
 			<p>You may now close this browser tab and return to your terminal.</p>
 		</body></html>`)
-		codeChan <- code
+		select {
+		case codeChan <- code:
+		default:
+		}
 	})
 
 	srv := &http.Server{Handler: mux}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 	go func() {
 		_ = srv.Serve(listener)
 	}()
@@ -204,7 +305,7 @@ func Login(ctx context.Context, scopes ...string) (*oauth2.Token, error) {
 
 	select {
 	case code := <-codeChan:
-		token, err := conf.Exchange(ctx, code)
+		token, err := conf.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 		if err != nil {
 			return nil, fmt.Errorf("token exchange failed: %w", err)
 		}
@@ -215,6 +316,8 @@ func Login(ctx context.Context, scopes ...string) (*oauth2.Token, error) {
 		return token, nil
 	case err := <-errChan:
 		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-time.After(3 * time.Minute):
 		return nil, fmt.Errorf("authentication timed out after 3 minutes")
 	}
