@@ -18,18 +18,18 @@ description: >-
 Command | Description | Common Flags
 :--- | :--- | :---
 `castor init` | Interactive onboarding wizard to setup namespace, storage, and Age keys | `--config, -c`
-`castor add <path>` | Register project or scan child directories for targets | `-r`, `-g`, `-y`, `-n`, `--name`, `--prefix`
+`castor add <path>` | Register project or scan child directories for targets | `-r`, `-g`, `-y`, `-n`, `--name`, `--prefix`, `--no-obfuscate`
 `castor remove <target>` | Remove registered target from config.toml (`--purge` to delete cloud archives) | `-y`, `--purge` (alias: `rm`)
 `castor provider [cmd]` | Manage storage destinations: list, add, remove, disable, enable, and test | `list`, `add`, `remove`, `disable`, `enable`, `test`
 `castor config [edit]` | View configuration or open in `$EDITOR` with post-save validation & warnings | `edit`
-`castor status` | Show target drift, last sync timestamps, timer health, and last run outcome | `--json`, `--no-tui`
+`castor status` | Show target drift, `[vault]` privacy badge, last sync timestamps, timer health | `--json`, `--no-tui`
 `castor diff [target]` | Compare local workspace against remote archive manifest without downloading archive | `-k <key>`, `-d <dest>`, `--json`
 `castor inspect <target>` | Inspect archive contents in-memory without extracting to disk | `-k <key>`, `-p <pattern>`, `--json`
 `castor cat <target> <file>` | Stream single file directly from remote archive to stdout or `--out` | `-k <key>`, `-o <file>`
-`castor push [target]` | Stream changed targets directly to cloud destinations | `-n`, `-f`, `-w <N>`, `-d <dest>`, `--no-tui`
+`castor push [target]` | Stream changed targets or instant server-side move for vault migrations | `-n`, `-f`, `-w <N>`, `-d <dest>`, `--no-tui`
 `castor pull [target]` | Decrypt and reconstitute an archive into local workspace | `--to <dir>`, `-k <key>`, `-f`, `--dest <name>`
 `castor verify [target]` | In-memory stream decryption & ciphertext SHA-256 validation | `-k <key>`, `--dest <name>`
-`castor ls` | List remote archives, byte sizes, and timestamps | `-s <ns>`, `--all-namespaces`, `--dest <name>`
+`castor ls` | List remote archives, byte sizes, and timestamps (maps vault hashes to names) | `-s <ns>`, `--all-namespaces`, `--dest <name>`
 `castor prune` | Garbage-collect remote archives no longer registered in config | `-n`, `-y`
 `castor schedule [cmd]` | Manage automated background backup timer, inspect run history & logs | `enable`, `disable`, `status`, `history`, `logs`, `run`
 `castor doctor` | Comprehensive health check of tools, Age keys, timer, and providers | `--config, -c`
@@ -51,10 +51,24 @@ castor add ~/Work/git -r --git-only --yes
 
 # Or launch interactive TUI checklist to pick projects:
 castor add ~/Work/git -r --git-only
+
+# Register target retaining human-readable cleartext cloud paths:
+castor add ~/Work/git/public-app --no-obfuscate
 ```
 *Note: Build junk (`node_modules`, `.venv`, `target`, `build`) is automatically pruned. Git repositories are treated as atomic units (their internal subdirectories are never split into separate targets).*
 
-### 1b. Renaming Targets (`castor mv` / `castor rename`)
+### 1b. Target Name Obfuscation & Anonymous Cloud Vaults
+When encryption is active (`encrypt = true`), Castor masks all cloud archive paths by default using deterministic HMAC-SHA256 hashes keyed to your Age public key and namespace:
+```text
+Local project: ~/Work/git/secret-app
+Cloud storage: namespace/vault/a1b2c3d4e5f67890.tar.zst.age
+```
+- Cloud storage providers only see uniform, anonymous hexadecimal blobs—they cannot learn project names or directory hierarchies.
+- The human-readable target name and Git metadata remain 100% preserved inside the Age-encrypted sidecar manifest (`.meta.json.age`).
+- `castor status` displays `[vault]` indicators for obfuscated targets.
+- `castor push` automatically performs instant server-side moves (`storage.Mover`) when migrating targets into or out of the vault namespace with zero re-upload.
+
+### 1c. Renaming Targets (`castor mv` / `castor rename`)
 Renames an existing target in `config.toml`, migrates local state tracking in `state.json`, and stream-renames remote cloud archives and sidecar metadata across all active destinations without re-uploading:
 ```bash
 # Rename target:
@@ -67,7 +81,7 @@ castor rename git/modo personal/modo
 castor mv modo git/modo --dry-run
 ```
 
-### 1c. Managing Storage Destinations & Providers (`castor provider` / `castor destination`)
+### 1d. Managing Storage Destinations & Providers (`castor provider` / `castor destination`)
 Castor supports zero-disk multi-cloud fan-out streaming to Local NVMe/NAS, Google Drive, Dropbox, and GCS:
 ```bash
 # List all configured destinations:

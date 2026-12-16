@@ -8,6 +8,22 @@ castor
 *.test
 *.out
 coverage.txt
+restored-app/
+
+# Demo runtime sandboxes & unreferenced video outputs
+demo/**/sandbox/
+demo/storage/
+demo/sample_data/
+demo/restored-app/
+demo/state.json
+demo/history.json
+demo/keys.txt
+demo/config.toml
+assets/demos/*.mp4
+assets/demos/*.webm
+/demo.gif
+/demo.mp4
+/demo.webm
 
 # OS and IDE files
 .DS_Store

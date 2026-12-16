@@ -35,7 +35,35 @@ Your Projects & Repos ───(Encrypted In-Memory Stream)───┬───
 
 ---
 
-## ⚡ The 30-Second Demo
+## ⚡ Feature Walkthroughs
+
+### 1. Zero-to-Hero Onboarding & Multi-Cloud Broadcast
+Initialize end-to-end Age encryption, configure multiple storage providers, register projects, and stream encrypted backups to all destinations simultaneously with zero disk overhead:
+<p align="center">
+  <img src="assets/demos/demo-1-onboard.gif" alt="Castor Onboarding and Multi-Provider Fan-Out Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+</p>
+
+### 2. Instant Zero-Download Secret Recovery (`castor cat`)
+Need an API key or database credential from a `.env` in cold storage? Inspect remote archives and pluck secrets directly into stdout or Unix pipes in milliseconds without downloading the archive or writing any temporary files:
+<p align="center">
+  <img src="assets/demos/demo-2-cat-secret.gif" alt="Castor Zero-Download Secret Recovery Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+</p>
+
+### 3. Workspace Auto-Discovery & Concurrent Push (`castor add --scan`)
+Point Castor at an entire directory tree. It automatically discovers Git repositories, filters out gigabytes of disposable build junk (`node_modules`, `.venv`, `target/`), and fans out parallel streaming workers:
+<p align="center">
+  <img src="assets/demos/demo-3-scan-push.gif" alt="Castor Workspace Discovery and Concurrent Push Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+</p>
+
+### 4. Background Automation & Audit History (`castor schedule`)
+Enable automated backups in seconds with native Linux systemd user timers (AC-power only, idle I/O priority). Inspect backup schedule, next execution, and track run durations and sync metrics with a full audit history:
+<p align="center">
+  <img src="assets/demos/demo-4-schedule.gif" alt="Castor Background Scheduling and Run History Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+</p>
+
+---
+
+## 🚀 Quickstart
 
 ### 1. Point at your projects
 Castor auto-discovers Git repositories and automatically ignores disposable build junk (`node_modules`, `.venv`, `target/`, `build/`, `dist/`):
@@ -97,10 +125,11 @@ Why pay $10–$20/month for another cloud backup subscription when you already h
 * **Google Cloud Storage:** Archive tier at **$0.0012 / GB / mo** (< $0.15/year for 10 GB of cold storage).
 * **Local NAS / External SSD:** Blazing-fast air-gapped snapshots at zero cost.
 
-### 🔐 2. True Zero-Knowledge Encryption
-Your code remains strictly yours:
+### 🔐 2. True Zero-Knowledge Encryption & Anonymous Vaults
+Your code and metadata remain strictly yours:
 * **Encrypted on Your Machine:** Every archive is encrypted client-side with modern Age (`age1...`) cryptography before touching the wire or remote storage.
-* **The Cloud Never Sees Your Files:** Cloud providers only store encrypted blobs. File names, directory structures, and code contents are completely invisible.
+* **Anonymous Cloud Vaults:** Remote archive paths are masked using keyed HMAC-SHA256 hashes (`namespace/vault/<hash>`). Cloud storage providers cannot see or rainbow-table repository names, project titles, or folder hierarchies.
+* **The Cloud Never Sees Your Files:** Cloud providers only store encrypted, anonymized blobs. File names, directory structures, and code contents are completely invisible.
 * **Even Castor Has No Keys:** Castor operates purely client-side; only your public key is stored on your machine for backups. Castor never has access to your private key. Encryption keys stay under your sovereign custody.
 
 ### 🎯 3. Explicit Targets & Multi-Destination Fan-Out
@@ -120,6 +149,7 @@ Your code remains strictly yours:
 
 ## ✨ Features You'll Love
 
+* 🔒 **Zero-Metadata Cloud Vaults:** Obfuscates remote archive paths into anonymous HMAC-SHA256 hashes (`namespace/vault/<hash>`). Cloud providers cannot see what repositories you are backing up.
 * ⚡ **Peek Without Downloading (`castor cat`):** Grab a `.env` or single source file from cold storage in milliseconds straight to stdout without downloading full multi-gigabyte archives.
 * 🚀 **Direct In-Memory Streaming:** Pipes encrypted archives straight to your cloud vaults in RAM. Zero temporary staging tarballs filling up your SSD.
 * 🤖 **Built for AI Coding Agents:** Ships with native skills for Claude, Gemini, and Antigravity so autonomous coding assistants can safely verify, audit, and run backups for you.
@@ -131,11 +161,13 @@ Your code remains strictly yours:
 
 Command | What It Does
 :--- | :---
-`castor push` | Packages, encrypts, and streams changed projects to your vaults (`-n` dry run, `-d` single destination)
+`castor push` | Packages, encrypts, and streams changed projects to your vaults (`-n` dry run, `-d` single destination, instant server-side move for migrations)
 `castor pull [target]` | Interactive fuzzy-search archive picker to restore any project
-`castor status` | Shows target drift, backup freshness, and multi-destination sync health
+`castor status` | Shows target drift, backup freshness, `[vault]` privacy status, and multi-destination sync health
 `castor diff [target]` | Sub-second diff of local git commit/dirty state vs remote archive (zero download)
 `castor cat <target> <file>` | Streams a single file from a remote encrypted archive directly to stdout or disk
+`castor add <path>` | Register a target or scan repositories (`--no-obfuscate` to retain cleartext cloud paths)
+`castor config [edit]` | View configuration summary or open `config.toml` in `$EDITOR` with post-save safety validation
 `castor provider [list\|add\|rm\|disable\|enable\|test]` | Manage storage destinations (Local NAS, Google Drive, Dropbox, GCS)
 `castor verify [target]` | In-memory stream decryption & SHA-256 integrity verification
 `castor mv <target> <new-name>` | Renames a project and migrates remote cloud archives without re-uploading

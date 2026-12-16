@@ -32,6 +32,7 @@ max_archive_size_gb = 5.0   # Circuit breaker ceiling per target (prevents accid
 
 [security]
 encrypt = true
+obfuscate = true            # Target name obfuscation (default: true). Masks cloud paths as namespace/vault/<hash>
 encryption_method = "age"
 age_public_keys = [
     "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
@@ -80,6 +81,7 @@ path = "~/Work/git/castor"
 type = "git"                     # "git", "documents", "media", "generic"
 compression = "zstd"             # "zstd" or "xz"
 create_git_bundle = true         # Bundles .git history, stashes, and tags into .castor/repo.bundle
+# obfuscate = false             # Optional: retain cleartext cloud path for this target
 # max_size_gb = 10.0             # Optional target-specific circuit breaker override
 # destinations = ["gcp-coldline"]# Optional: route target strictly to specific destinations
 

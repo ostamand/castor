@@ -27,7 +27,7 @@ endif
 SKILLS_SRC := $(CURDIR)/skills
 SKILLS_DEST := $(HOME)/.gemini/config/skills
 
-.PHONY: all build test clean dist install install-skills uninstall-skills uninstall uninstall-all tidy fmt lint
+.PHONY: all build test clean dist install install-skills uninstall-skills uninstall uninstall-all tidy fmt lint demo demo-1 demo-2 demo-3 demo-4 demo-all demo-clean
 
 all: build
 
@@ -58,6 +58,45 @@ fmt:
 
 clean:
 	rm -rf bin/ dist/
+
+demo: demo-all
+
+demo-1: build
+	@echo "🎬 Setting up Demo 1 (Onboarding & Multi-Provider Fan-Out)..."
+	@mkdir -p assets/demos
+	@./demo/demo-1-onboard/setup.sh
+	@vhs demo/demo-1-onboard.tape
+	@echo "✔ Demo 1 rendered to assets/demos/demo-1-onboard.*"
+
+demo-2: build
+	@echo "🎬 Setting up Demo 2 (Zero-Download Secret Recovery)..."
+	@mkdir -p assets/demos
+	@./demo/demo-2-cat-secret/setup.sh
+	@vhs demo/demo-2-cat-secret.tape
+	@echo "✔ Demo 2 rendered to assets/demos/demo-2-cat-secret.*"
+
+demo-3: build
+	@echo "🎬 Setting up Demo 3 (Workspace Auto-Discovery & Concurrent Push)..."
+	@mkdir -p assets/demos
+	@./demo/demo-3-scan-push/setup.sh
+	@vhs demo/demo-3-scan-push.tape
+	@echo "✔ Demo 3 rendered to assets/demos/demo-3-scan-push.*"
+
+demo-4: build
+	@echo "🎬 Setting up Demo 4 (Automated Scheduling & Run History)..."
+	@mkdir -p assets/demos
+	@./demo/demo-4-schedule/setup.sh
+	@vhs demo/demo-4-schedule.tape
+	@echo "✔ Demo 4 rendered to assets/demos/demo-4-schedule.*"
+
+demo-all: demo-1 demo-2 demo-3 demo-4
+	@echo "✔ All 4 feature demos rendered in assets/demos/:"
+	@ls -lh assets/demos/
+
+demo-clean:
+	@rm -rf demo/storage demo/sample_data demo/restored-app demo/state.json demo/keys.txt demo/config.toml restored-app
+	@rm -rf demo/demo-1-onboard/sandbox demo/demo-2-cat-secret/sandbox demo/demo-3-scan-push/sandbox demo/demo-4-schedule/sandbox
+	@echo "✔ Demo environments cleaned."
 
 install-skills:
 	@mkdir -p $(SKILLS_DEST)
