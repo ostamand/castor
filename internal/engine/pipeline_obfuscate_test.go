@@ -177,3 +177,97 @@ func TestObfuscatedPipelineAndTransition(t *testing.T) {
 	}
 	_ = path.Base("")
 }
+
+// TestObfuscatedCustomSaltAndMultiRecipient verifies H3: archives pushed with a
+// custom obfuscation_salt and multiple Age recipients can be inspected, catted,
+// diffed, and restored using the 2nd recipient's secret key.
+func TestObfuscatedCustomSaltAndMultiRecipient(t *testing.T) {
+	ctx := context.Background()
+
+	kp1, err := crypto.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("failed generating keypair 1: %v", err)
+	}
+	kp2, err := crypto.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("failed generating keypair 2: %v", err)
+	}
+
+	sourceDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(sourceDir, ".env"), []byte("SECRET_TOKEN=ok\n"), 0644)
+
+	targetCfg := config.TargetConfig{
+		Name: "multi-rec-app",
+		Path: sourceDir,
+		Type: "generic",
+	}
+
+	cfg := &config.Config{
+		Namespace: "workstation",
+		Security: config.SecurityConfig{
+			Encrypt:         true,
+			AgePublicKeys:   []string{kp1.PublicKey, kp2.PublicKey},
+			ObfuscationSalt: "custom-random-salt-hex-9876543210",
+		},
+		Destinations: []config.DestinationConfig{
+			{Name: "mem", Provider: "memory"},
+		},
+	}
+
+	memProv := storage.NewMemoryProvider("mem")
+	providers := map[string]storage.Provider{"mem": memProv}
+
+	res, err := StreamArchive(ctx, targetCfg, cfg, providers, nil)
+	if err != nil {
+		t.Fatalf("StreamArchive failed: %v", err)
+	}
+
+	expectedObf := config.ObfuscatedCloudKey("workstation", "multi-rec-app", cfg.Security.ObfuscationSalt)
+	if res.CloudKey != expectedObf {
+		t.Fatalf("expected CloudKey %q, got %q", expectedObf, res.CloudKey)
+	}
+
+	canonicalKey := config.CanonicalCloudKey("workstation", "multi-rec-app")
+	salt := cfg.ObfuscationSalt()
+
+	// Inspect using 2nd recipient secret key + config salt
+	entries, meta, err := InspectArchive(ctx, memProv, canonicalKey, kp2.SecretKey, "", salt)
+	if err != nil {
+		t.Fatalf("InspectArchive with 2nd recipient + custom salt failed: %v", err)
+	}
+	if len(entries) == 0 || meta == nil {
+		t.Fatalf("expected entries and metadata, got entries=%d meta=%v", len(entries), meta)
+	}
+
+	// Cat using 2nd recipient secret key + config salt
+	var buf strings.Builder
+	if _, err := CatFileFromArchive(ctx, memProv, canonicalKey, ".env", kp2.SecretKey, &buf, salt); err != nil {
+		t.Fatalf("CatFileFromArchive with 2nd recipient + custom salt failed: %v", err)
+	}
+	if buf.String() != "SECRET_TOKEN=ok\n" {
+		t.Fatalf("unexpected cat output: %q", buf.String())
+	}
+
+	// Diff using 2nd recipient secret key + config salt
+	diffRes, err := CompareTargetWithRemote(ctx, memProv, targetCfg, "workstation", kp2.SecretKey, salt)
+	if err != nil {
+		t.Fatalf("CompareTargetWithRemote failed: %v", err)
+	}
+	if diffRes.Status != StatusSynced {
+		t.Fatalf("expected StatusSynced, got %s (%s)", diffRes.Status, diffRes.Summary)
+	}
+
+	// Restore using 2nd recipient secret key + config salt
+	restoreDir := t.TempDir()
+	restoreRes, err := RestoreArchive(ctx, memProv, canonicalKey, restoreDir, kp2.SecretKey, true, salt)
+	if err != nil {
+		t.Fatalf("RestoreArchive with 2nd recipient + custom salt failed: %v", err)
+	}
+	if !restoreRes.SHAMatched {
+		t.Errorf("expected SHA match on restore")
+	}
+	got, err := os.ReadFile(filepath.Join(restoreDir, ".env"))
+	if err != nil || string(got) != "SECRET_TOKEN=ok\n" {
+		t.Fatalf("restored .env mismatch: %q (%v)", string(got), err)
+	}
+}

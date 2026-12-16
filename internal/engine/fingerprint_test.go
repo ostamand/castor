@@ -126,6 +126,68 @@ func TestGitFingerprintEvolution(t *testing.T) {
 	if fp7 == fp5 {
 		t.Errorf("expected fingerprint to change when stash is present")
 	}
+
+	// 9. Editing an already-modified tracked file must change fingerprint (H2)
+	_ = os.WriteFile(f1, []byte("edit pass 1"), 0644)
+	fpDirty1, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	_ = os.WriteFile(f1, []byte("edit pass 2 with more bytes"), 0644)
+	fpDirty2, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpDirty1 == fpDirty2 {
+		t.Errorf("expected fingerprint to change when editing an already-modified file")
+	}
+
+	// 10. Editing an untracked file must change fingerprint (H2)
+	_ = os.WriteFile(f2, []byte("untracked v1"), 0644)
+	fpUntracked1, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	_ = os.WriteFile(f2, []byte("untracked v2 longer"), 0644)
+	fpUntracked2, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpUntracked1 == fpUntracked2 {
+		t.Errorf("expected fingerprint to change when editing an untracked file")
+	}
+
+	// 11. Adding a second stash must change fingerprint (H2)
+	runGitCmd(t, repoDir, "stash", "push", "-u", "-m", "second stash")
+	fpStash2, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpStash2 == fp7 {
+		t.Errorf("expected fingerprint to change when adding a second stash")
+	}
+
+	// 12. Creating a tag or updating another branch must change fingerprint (H2)
+	runGitCmd(t, repoDir, "tag", "v0.0.1-test")
+	fpTag, _, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpTag == fpStash2 {
+		t.Errorf("expected fingerprint to change when a tag is created")
+	}
+
+	// 13. Git remotes are captured in metadata
+	runGitCmd(t, repoDir, "remote", "add", "origin", "https://github.com/example/castor-test.git")
+	_, metaRemote, err := GitFingerprint(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaRemote.Remotes["origin"] != "https://github.com/example/castor-test.git" {
+		t.Errorf("expected origin remote to be captured, got: %+v", metaRemote.Remotes)
+	}
 }
 
 func TestDirectoryFingerprintDrift(t *testing.T) {

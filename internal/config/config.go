@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/ostamand/castor/internal/sysinfo"
@@ -59,7 +58,7 @@ type TargetConfig struct {
 	Name            string   `toml:"name,omitempty"`
 	Path            string   `toml:"path"`
 	Type            string   `toml:"type"` // "git", "documents", "media", "generic"
-	Compression     string   `toml:"compression,omitempty"` // "zstd", "xz"
+	Compression     string   `toml:"compression,omitempty"` // "zstd"
 	CreateGitBundle bool     `toml:"create_git_bundle,omitempty"`
 	Namespace       string   `toml:"namespace,omitempty"` // Sub-namespace override
 	MaxSizeGB       float64  `toml:"max_size_gb,omitempty"`
@@ -287,6 +286,12 @@ func (c *Config) Validate() error {
 		if t.Compression == "" {
 			t.Compression = "zstd"
 		}
+		switch strings.ToLower(t.Compression) {
+		case "zstd", "zst":
+			t.Compression = "zstd"
+		default:
+			return fmt.Errorf("target '%s' has unsupported compression '%s' (only 'zstd' is supported)", t.Name, t.Compression)
+		}
 	}
 
 	return nil
@@ -307,8 +312,23 @@ func SaveConfig(path string, cfg *Config) error {
 		return fmt.Errorf("failed to encode config to TOML: %w", err)
 	}
 
-	tmpFile := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config.toml.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpFile := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpFile)
 		return err
 	}
 	if err := os.Rename(tmpFile, path); err != nil {

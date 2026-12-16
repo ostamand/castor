@@ -263,8 +263,7 @@ if [ "$IS_ENCRYPTED" = true ]; then
   # 2. Check if user passed key string directly
   elif [ -n "$KEY_INPUT" ]; then
     KEY_FILE="$TEMP_DIR/key.txt"
-    echo "$KEY_INPUT" > "$KEY_FILE"
-    chmod 600 "$KEY_FILE"
+    (umask 077 && printf '%s\n' "$KEY_INPUT" > "$KEY_FILE")
   # 3. Check default Castor keys file if present
   elif [ -f "$HOME/.config/castor/keys.txt" ]; then
     KEY_FILE="$HOME/.config/castor/keys.txt"
@@ -281,8 +280,7 @@ if [ "$IS_ENCRYPTED" = true ]; then
         exit 1
       fi
       KEY_FILE="$TEMP_DIR/key.txt"
-      echo "$PROMPTED_KEY" > "$KEY_FILE"
-      chmod 600 "$KEY_FILE"
+      (umask 077 && printf '%s\n' "$PROMPTED_KEY" > "$KEY_FILE")
     else
       echo "${RED}Error: Archive is encrypted, but no secret key was provided.${RESET}" >&2
       echo "Use '-k <key>', or set AGE_SECRET_KEY='AGE-SECRET-KEY-1...'." >&2
@@ -298,9 +296,9 @@ fi
 # Helper pipeline that outputs raw uncompressed tar stream to stdout
 stream_tar() {
   if [ "$IS_ENCRYPTED" = true ]; then
-    "$AGE_BIN" -d -i "$KEY_FILE" "$ARCHIVE_PATH" | $DECOMPRESSOR
+    "$AGE_BIN" -d -i "$KEY_FILE" -- "$ARCHIVE_PATH" | $DECOMPRESSOR
   else
-    $DECOMPRESSOR "$ARCHIVE_PATH"
+    $DECOMPRESSOR -- "$ARCHIVE_PATH"
   fi
 }
 
@@ -309,7 +307,7 @@ if [ -n "$EXTRACT_FILE" ]; then
   # Clean leading ./ or / from query
   CLEAN_QUERY="${EXTRACT_FILE#./}"
   CLEAN_QUERY="${CLEAN_QUERY#/}"
-  stream_tar | tar -xO "$CLEAN_QUERY" 2>/dev/null || {
+  stream_tar | tar -xO -- "$CLEAN_QUERY" 2>/dev/null || {
     echo "${RED}Error: File '$EXTRACT_FILE' not found in archive.${RESET}" >&2
     exit 1
   }
@@ -344,7 +342,7 @@ echo "Source archive:      ${BOLD}$ARCHIVE_PATH${RESET}"
 echo "Destination:         ${BOLD}$DEST_DIR${RESET}"
 echo
 
-if [ -d "$DEST_DIR" ] && [ "$(ls -A "$DEST_DIR" 2>/dev/null)" ]; then
+if [ -d "$DEST_DIR" ] && [ "$(ls -A -- "$DEST_DIR" 2>/dev/null)" ]; then
   if [ "$FORCE" = false ]; then
     if [ -t 0 ]; then
       echo -n "${YELLOW}⚠️ Destination directory '$DEST_DIR' is not empty. Overwrite? [y/N]: ${RESET}"
@@ -363,7 +361,7 @@ if [ -d "$DEST_DIR" ] && [ "$(ls -A "$DEST_DIR" 2>/dev/null)" ]; then
   fi
 fi
 
-mkdir -p "$DEST_DIR"
+mkdir -p -- "$DEST_DIR"
 
 echo "⏳ Decrypting and extracting files..."
 if [ "$VERBOSE" = true ]; then
@@ -380,29 +378,70 @@ if [ -f "$BUNDLE_FILE" ] && [ "$SKIP_GIT" = false ]; then
   if command -v git >/dev/null 2>&1; then
     echo "📦 Reconstituting Git repository from embedded bundle..."
     GIT_DIR="$DEST_DIR/.git"
-    rm -rf "$GIT_DIR"
+    STAGING_GIT="$DEST_DIR/.castor/git-staging"
+    BACKUP_GIT="$DEST_DIR/.castor/git-backup"
+    rm -rf -- "$STAGING_GIT" "$BACKUP_GIT"
 
-    # Clone bundle directly as bare mirror into .git
-    git clone --mirror "$BUNDLE_FILE" "$GIT_DIR" >/dev/null 2>&1 || \
-      git clone "$BUNDLE_FILE" "$GIT_DIR" >/dev/null 2>&1
+    # Clone bundle into staging dir first so any existing .git is untouched if cloning fails
+    if ! git clone --mirror -- "$BUNDLE_FILE" "$STAGING_GIT" >/dev/null 2>&1; then
+      rm -rf -- "$STAGING_GIT"
+      git clone --bare -- "$BUNDLE_FILE" "$STAGING_GIT" >/dev/null 2>&1
+    fi
 
-    # Convert to standard working-tree git repo
-    git -C "$DEST_DIR" config core.bare false
+    # Remove temporary origin pointing at the bundle file and convert to working-tree repo
+    git --git-dir "$STAGING_GIT" remote remove origin >/dev/null 2>&1 || true
+    git --git-dir "$STAGING_GIT" config --unset-all remote.origin.mirror >/dev/null 2>&1 || true
+    git --git-dir "$STAGING_GIT" config core.bare false
 
-    # Determine default branch
-    DEFAULT_BRANCH="$(git -C "$DEST_DIR" symbolic-ref --short HEAD 2>/dev/null || echo "main")"
-    git -C "$DEST_DIR" checkout "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
-    git -C "$DEST_DIR" reset --mixed >/dev/null 2>&1 || true
+    HAD_EXISTING_GIT=false
+    if [ -e "$GIT_DIR" ] || [ -L "$GIT_DIR" ]; then
+      mv -- "$GIT_DIR" "$BACKUP_GIT"
+      HAD_EXISTING_GIT=true
+    fi
 
-    # Restore stash if present
-    if git -C "$DEST_DIR" rev-parse --verify refs/stash >/dev/null 2>&1; then
-      STASH_OID="$(git -C "$DEST_DIR" rev-parse --verify refs/stash 2>/dev/null || echo "")"
-      if [ -n "$STASH_OID" ]; then
-        git -C "$DEST_DIR" update-ref -m "restored stash" refs/stash "$STASH_OID" >/dev/null 2>&1 || true
+    if ! mv -- "$STAGING_GIT" "$GIT_DIR"; then
+      if [ "$HAD_EXISTING_GIT" = true ]; then
+        mv -- "$BACKUP_GIT" "$GIT_DIR" 2>/dev/null || true
+      fi
+      echo "${RED}Error: Failed to swap reconstituted .git into place.${RESET}" >&2
+      exit 1
+    fi
+
+    # Preserve bundle HEAD if valid; otherwise align to main, master, or first available branch
+    if ! git -C "$DEST_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
+      DEFAULT_BRANCH=""
+      for candidate in refs/heads/main refs/heads/master; do
+        if git -C "$DEST_DIR" rev-parse --verify "$candidate" >/dev/null 2>&1; then
+          DEFAULT_BRANCH="$candidate"
+          break
+        fi
+      done
+      if [ -z "$DEFAULT_BRANCH" ]; then
+        DEFAULT_BRANCH="$(git -C "$DEST_DIR" for-each-ref --format='%(refname)' refs/heads | head -n1 || true)"
+      fi
+      if [ -n "$DEFAULT_BRANCH" ]; then
+        git -C "$DEST_DIR" symbolic-ref HEAD "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
       fi
     fi
 
-    rm -rf "$DEST_DIR/.castor"
+    # Reconcile index with unpacked working tree files without clobbering uncommitted edits
+    if git -C "$DEST_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
+      git -C "$DEST_DIR" reset --mixed >/dev/null 2>&1 || true
+    fi
+
+    # Restore stash reflog if refs/stash is present (preserving bare ref on stash store failure)
+    if git -C "$DEST_DIR" rev-parse --verify refs/stash >/dev/null 2>&1; then
+      STASH_OID="$(git -C "$DEST_DIR" rev-parse --verify refs/stash 2>/dev/null || echo "")"
+      if [ -n "$STASH_OID" ]; then
+        STASH_MSG="$(git -C "$DEST_DIR" log -1 --format=%s "$STASH_OID" 2>/dev/null || echo "restored stash")"
+        git -C "$DEST_DIR" update-ref -d refs/stash >/dev/null 2>&1 || true
+        if ! git -C "$DEST_DIR" stash store -m "${STASH_MSG:-restored stash}" -- "$STASH_OID" >/dev/null 2>&1; then
+          git -C "$DEST_DIR" update-ref refs/stash "$STASH_OID" >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+
+    rm -rf -- "$DEST_DIR/.castor"
     echo "${GREEN}✔ Full Git history, branch heads, and stashes restored.${RESET}"
   else
     echo "${YELLOW}ℹ Note: '.castor/repo.bundle' found. Install Git to reconstruct full version history.${RESET}"

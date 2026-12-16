@@ -86,6 +86,14 @@ func TestConfigValidation(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Errorf("Expected error for duplicate target name 'app', got nil")
 	}
+
+	// Unsupported compression (e.g. xz) must be rejected
+	cfg.Targets = []TargetConfig{
+		{Name: "app", Path: "/path/one", Compression: "xz"},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Errorf("Expected error for unsupported compression 'xz', got nil")
+	}
 }
 
 func TestNormalizeTargetName(t *testing.T) {

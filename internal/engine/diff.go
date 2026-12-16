@@ -59,6 +59,7 @@ func CompareTargetWithRemote(
 	target config.TargetConfig,
 	namespace string,
 	secretKey string,
+	extraSalts ...string,
 ) (*TargetDiff, error) {
 	canonicalKey := config.CanonicalCloudKey(namespace, target.Name)
 	targetPath := sysinfo.ExpandHome(target.Path)
@@ -70,13 +71,18 @@ func CompareTargetWithRemote(
 	}
 
 	// 1. Locate and read remote metadata
-	_, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey)
+	_, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey, extraSalts...)
 	if err == nil && metaObj != "" {
-		if metaR, err := prov.NewReader(ctx, metaObj); err == nil {
-			meta, _ := ReadMetadata(metaR, secretKey, strings.HasSuffix(metaObj, ".age"))
-			_ = metaR.Close()
-			diff.RemoteMeta = meta
+		metaR, openErr := prov.NewReader(ctx, metaObj)
+		if openErr != nil {
+			return nil, fmt.Errorf("failed to open remote metadata '%s': %w", metaObj, openErr)
 		}
+		meta, readErr := ReadMetadata(metaR, secretKey, strings.HasSuffix(metaObj, ".age"))
+		_ = metaR.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to read/decrypt remote metadata '%s': %w", metaObj, readErr)
+		}
+		diff.RemoteMeta = meta
 	}
 
 	// 2. Check local existence
@@ -116,28 +122,12 @@ func CompareTargetWithRemote(
 	diff.IsGit = gitErr == nil
 
 	if diff.IsGit {
-		// Run git queries
-		cmdBranch := exec.Command("git", "-C", targetPath, "rev-parse", "--abbrev-ref", "HEAD")
-		if out, err := cmdBranch.Output(); err == nil {
-			diff.LocalBranch = strings.TrimSpace(string(out))
-		}
-
-		cmdHead := exec.Command("git", "-C", targetPath, "rev-parse", "HEAD")
-		if out, err := cmdHead.Output(); err == nil {
-			diff.LocalCommit = strings.TrimSpace(string(out))
-		}
-
-		cmdStatus := exec.Command("git", "-C", targetPath, "status", "--porcelain")
-		if out, err := cmdStatus.Output(); err == nil {
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			count := 0
-			for _, l := range lines {
-				if strings.TrimSpace(l) != "" {
-					count++
-				}
-			}
-			diff.LocalUncommittedCount = count
-			diff.LocalDirty = count > 0
+		// Use GitFingerprint so local uncommitted counts (-uall) match sidecar metadata exactly
+		if _, localMeta, fpErr := GitFingerprint(targetPath); fpErr == nil && localMeta != nil {
+			diff.LocalBranch = localMeta.Branch
+			diff.LocalCommit = localMeta.Commit
+			diff.LocalDirty = localMeta.Dirty
+			diff.LocalUncommittedCount = localMeta.UncommittedCount
 		}
 
 		cmdStash := exec.Command("git", "-C", targetPath, "stash", "list")
@@ -159,6 +149,14 @@ func CompareTargetWithRemote(
 					diff.Status = StatusDirtyDrift
 					diff.Summary = fmt.Sprintf("Same commit (%s), but uncommitted changes differ (Local: %d uncommitted, Remote: %d).",
 						ShortCommit(diff.LocalCommit), diff.LocalUncommittedCount, diff.RemoteUncommittedCount)
+				} else if diff.LocalBranch != "" && diff.RemoteBranch != "" && diff.LocalBranch != diff.RemoteBranch {
+					diff.Status = StatusDirtyDrift
+					diff.Summary = fmt.Sprintf("Same commit (%s), but branch differs (Local: '%s', Remote: '%s').",
+						ShortCommit(diff.LocalCommit), diff.LocalBranch, diff.RemoteBranch)
+				} else if (diff.LocalStashes > 0) != diff.RemoteStashes {
+					diff.Status = StatusDirtyDrift
+					diff.Summary = fmt.Sprintf("Same commit (%s), but stash state differs (Local: %d stash(es), Remote has stash: %v).",
+						ShortCommit(diff.LocalCommit), diff.LocalStashes, diff.RemoteStashes)
 				} else {
 					diff.Status = StatusSynced
 					diff.Summary = fmt.Sprintf("In sync at commit %s on branch '%s'.", ShortCommit(diff.LocalCommit), diff.LocalBranch)
@@ -201,14 +199,9 @@ func CompareTargetWithRemote(
 			diff.Summary = "Git metadata incomplete on remote."
 		}
 	} else {
-		// Non-Git directory
-		var localBytes int64
-		_ = filepath.Walk(targetPath, func(_ string, info os.FileInfo, err error) error {
-			if err == nil && !info.IsDir() {
-				localBytes += info.Size()
-			}
-			return nil
-		})
+		// Non-Git directory: respect target-type exclusions when computing local size
+		excludes := ExcludesForTargetType(target.Type, config.DefaultConfig().Rules)
+		_, localBytes, _ := DirectoryFingerprint(targetPath, excludes)
 		diff.LocalBytes = localBytes
 
 		if localBytes == diff.RemoteBytes {

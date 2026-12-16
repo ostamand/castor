@@ -82,9 +82,9 @@ func StreamArchive(
 	var err error
 
 	if target.Type == "git" {
-		fingerprint, gitMeta, err = GitFingerprint(targetPath)
+		fingerprint, gitMeta, err = GitFingerprintWithExcludes(targetPath, ExcludesForTargetType("git", cfg.Rules))
 	} else {
-		fingerprint, _, err = DirectoryFingerprint(targetPath, cfg.Rules.Generic.Excludes)
+		fingerprint, _, err = DirectoryFingerprint(targetPath, ExcludesForTargetType(target.Type, cfg.Rules))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("fingerprinting failed for target '%s': %w", targetName, err)
@@ -127,6 +127,9 @@ func StreamArchive(
 	for _, dest := range activeDests {
 		prov, ok := providers[dest.Name]
 		if !ok {
+			for _, opened := range namedWriters {
+				_ = storage.AbortWriter(opened.Writer)
+			}
 			return nil, fmt.Errorf("destination provider '%s' not found", dest.Name)
 		}
 		w, err := prov.NewWriter(ctx, archiveRemotePath)
@@ -206,15 +209,15 @@ func StreamArchive(
 
 	// Pack files into the compression pipeline
 	uncompressedBytes, packedGitMeta, archiveErr := ArchiveTarget(zstdWriter, target, cfg.Rules)
-	if packedGitMeta != nil && gitMeta == nil {
+	if packedGitMeta != nil {
 		gitMeta = packedGitMeta
 	}
 
-	// Flush compression and encryption trailers. If archiving already failed,
-	// abort every destination first so no partial payload can be committed over
-	// the previous good archive; the trailer writes then harmlessly fail.
+	// Flush compression and encryption trailers. If archiving failed or context was
+	// cancelled (e.g. SIGINT/SIGTERM), abort every destination first so no partial
+	// payload can be committed over the previous good archive.
 	var closeZstdErr, closeAgeErr, closeMultiErr error
-	if archiveErr != nil {
+	if archiveErr != nil || ctx.Err() != nil {
 		_ = multiWriter.Abort()
 		_ = zstdWriter.Close()
 		if ageWriter != nil {
@@ -225,7 +228,7 @@ func StreamArchive(
 		if ageWriter != nil {
 			closeAgeErr = ageWriter.Close()
 		}
-		if closeZstdErr != nil || closeAgeErr != nil {
+		if closeZstdErr != nil || closeAgeErr != nil || ctx.Err() != nil {
 			_ = multiWriter.Abort()
 		} else {
 			closeMultiErr = multiWriter.Close()
@@ -233,6 +236,10 @@ func StreamArchive(
 	}
 
 	close(doneProgress)
+
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("upload cancelled (aborted cleanly, previous archive left intact): %w", ctx.Err())
+	}
 
 	for _, e := range []error{archiveErr, closeZstdErr, closeAgeErr} {
 		if errors.Is(e, ErrArchiveTooLarge) {
@@ -320,11 +327,9 @@ func StreamArchive(
 	// Clean up alternate archive if transitioning between plain and obfuscated
 	alternateKey := canonicalKey
 	if !isObfuscated {
-		salt := ""
-		if len(cfg.Security.AgePublicKeys) > 0 {
-			salt = cfg.Security.AgePublicKeys[0]
+		if salt := cfg.ObfuscationSalt(); salt != "" {
+			alternateKey = config.ObfuscatedCloudKey(cfg.Namespace, targetName, salt)
 		}
-		alternateKey = config.ObfuscatedCloudKey(cfg.Namespace, targetName, salt)
 	}
 	if alternateKey != cloudKey {
 		altArchiveFile := config.ArchiveFileName(path.Base(alternateKey), compression, cfg.Security.Encrypt)

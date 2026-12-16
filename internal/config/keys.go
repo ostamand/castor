@@ -42,20 +42,36 @@ func ObfuscatedCloudKey(namespace, targetName, saltKey string) string {
 	return "vault/" + hashHex
 }
 
+// ObfuscationSalt returns the effective HMAC salt for vault path obfuscation.
+// Prefers Security.ObfuscationSalt when set, falling back to the first Age public key.
+func (c *Config) ObfuscationSalt() string {
+	if c == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(c.Security.ObfuscationSalt); s != "" {
+		return s
+	}
+	if len(c.Security.AgePublicKeys) > 0 {
+		return strings.TrimSpace(c.Security.AgePublicKeys[0])
+	}
+	return ""
+}
+
 // TargetCloudKey returns the effective remote storage path for a target based on its obfuscation setting.
 func TargetCloudKey(cfg *Config, target TargetConfig) string {
-	if cfg != nil && cfg.IsTargetObfuscated(target) {
-		salt := cfg.Security.ObfuscationSalt
-		if salt == "" && len(cfg.Security.AgePublicKeys) > 0 {
-			salt = cfg.Security.AgePublicKeys[0]
-		}
-		return ObfuscatedCloudKey(cfg.Namespace, target.Name, salt)
-	}
 	ns := ""
 	if cfg != nil {
 		ns = cfg.Namespace
 	}
-	return CanonicalCloudKey(ns, target.Name)
+	return TargetCloudKeyForNamespace(cfg, ns, target)
+}
+
+// TargetCloudKeyForNamespace returns the effective remote storage path for a target in the given namespace.
+func TargetCloudKeyForNamespace(cfg *Config, namespace string, target TargetConfig) string {
+	if cfg != nil && cfg.IsTargetObfuscated(target) {
+		return ObfuscatedCloudKey(namespace, target.Name, cfg.ObfuscationSalt())
+	}
+	return CanonicalCloudKey(namespace, target.Name)
 }
 
 // ArchiveFileName returns the full archive file name, e.g. rollmind.tar.zst.age
@@ -142,10 +158,7 @@ func ResolveTargetCloudKey(identifier string, cfg *Config) string {
 		return identifier
 	}
 	cleanID := CleanArchiveKey(strings.TrimSpace(identifier))
-	salt := cfg.Security.ObfuscationSalt
-	if salt == "" && len(cfg.Security.AgePublicKeys) > 0 {
-		salt = cfg.Security.AgePublicKeys[0]
-	}
+	salt := cfg.ObfuscationSalt()
 
 	for _, t := range cfg.Targets {
 		// Match by target name

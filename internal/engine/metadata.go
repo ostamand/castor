@@ -41,11 +41,12 @@ type OriginMeta struct {
 }
 
 type GitMeta struct {
-	Commit           string `json:"commit"`
-	Branch           string `json:"branch"`
-	HasStash         bool   `json:"has_stash"`
-	Dirty            bool   `json:"dirty"`
-	UncommittedCount int    `json:"uncommitted_files_count"`
+	Commit           string            `json:"commit"`
+	Branch           string            `json:"branch"`
+	HasStash         bool              `json:"has_stash"`
+	Dirty            bool              `json:"dirty"`
+	UncommittedCount int               `json:"uncommitted_files_count"`
+	Remotes          map[string]string `json:"remotes,omitempty"`
 }
 
 type PayloadMeta struct {
