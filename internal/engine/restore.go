@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -30,6 +29,13 @@ type RestoreResult struct {
 	SHAMatched   bool
 }
 
+// isPathSafe checks that a resolved path stays within the allowed base directory
+func isPathSafe(base, target string) bool {
+	cleanBase := filepath.Clean(base) + string(filepath.Separator)
+	cleanTarget := filepath.Clean(target)
+	return strings.HasPrefix(cleanTarget, cleanBase) || cleanTarget == filepath.Clean(base)
+}
+
 // RestoreArchive streams down, decrypts, and reconstitutes an archive into destDir
 func RestoreArchive(
 	ctx context.Context,
@@ -42,28 +48,9 @@ func RestoreArchive(
 	start := time.Now()
 
 	// 1. Locate archive object
-	dirScope := path.Dir(canonicalKey)
-	baseName := path.Base(canonicalKey)
-
-	objects, err := prov.List(ctx, canonicalKey)
+	archiveObj, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to locate archive '%s': %w", canonicalKey, err)
-	}
-
-	var archiveObj, metaObj string
-	for _, obj := range objects {
-		cleanName := strings.TrimPrefix(obj.Name, "archives/")
-		if strings.HasPrefix(cleanName, canonicalKey+".tar") {
-			archiveObj = cleanName
-		} else if strings.HasPrefix(cleanName, canonicalKey+".meta") {
-			metaObj = cleanName
-		}
-	}
-
-	if archiveObj == "" {
-		// Fallback exact guess
-		archiveObj = path.Join(dirScope, baseName+".tar.zst.age")
-		metaObj = path.Join(dirScope, baseName+".meta.json.age")
 	}
 
 	// 2. Fetch and parse sidecar metadata if available
@@ -149,9 +136,12 @@ func RestoreArchive(
 				return nil, err
 			}
 			n, err := io.Copy(f, tr)
-			f.Close()
+			closeErr := f.Close()
 			if err != nil {
 				return nil, err
+			}
+			if closeErr != nil {
+				return nil, fmt.Errorf("failed to flush file '%s': %w", targetPath, closeErr)
 			}
 			filesCount++
 			bytesCount += n
@@ -161,6 +151,11 @@ func RestoreArchive(
 			}
 
 		case tar.TypeSymlink:
+			// Validate symlink target stays within destDir to prevent path traversal
+			resolvedLink := filepath.Join(filepath.Dir(targetPath), header.Linkname)
+			if !isPathSafe(destDir, resolvedLink) {
+				continue // Refuse symlinks that escape destination directory
+			}
 			_ = os.Remove(targetPath)
 			if err := os.Symlink(header.Linkname, targetPath); err != nil {
 				return nil, err
@@ -176,42 +171,56 @@ func RestoreArchive(
 
 		// Mirror clone the bundle directly into .git
 		cloneCmd := exec.Command("git", "clone", "--mirror", foundBundlePath, gitDir)
-		if err := cloneCmd.Run(); err == nil {
-			// Convert bare mirror to working-tree repository
-			cfgCmd := exec.Command("git", "-C", destDir, "config", "core.bare", "false")
-			_ = cfgCmd.Run()
-
-			// Align branch HEAD
-			branch := "main"
-			if meta != nil && meta.Git != nil && meta.Git.Branch != "" && meta.Git.Branch != "HEAD" {
-				branch = meta.Git.Branch
-			}
-			checkoutCmd := exec.Command("git", "-C", destDir, "checkout", branch)
-			_ = checkoutCmd.Run()
-
-			// Reset index to HEAD without modifying unpacked files
-			resetCmd := exec.Command("git", "-C", destDir, "reset", "--mixed")
-			_ = resetCmd.Run()
-
-			// Re-enable stash reflog if refs/stash was preserved
-			stashVerify := exec.Command("git", "-C", destDir, "rev-parse", "--verify", "refs/stash")
-			if stashOut, err := stashVerify.Output(); err == nil {
-				stashOID := strings.TrimSpace(string(stashOut))
-				if stashOID != "" {
-					stashMsg := "restored stash"
-					if msgOut, err := exec.Command("git", "-C", destDir, "log", "-1", "--format=%s", stashOID).Output(); err == nil {
-						trimmed := strings.TrimSpace(string(msgOut))
-						if trimmed != "" {
-							stashMsg = trimmed
-						}
-					}
-					_ = exec.Command("git", "-C", destDir, "update-ref", "-d", "refs/stash").Run()
-					_ = exec.Command("git", "-C", destDir, "stash", "store", "-m", stashMsg, stashOID).Run()
-				}
-			}
-
-			gitRestored = true
+		if out, err := cloneCmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("git clone --mirror failed: %s: %w", string(out), err)
 		}
+
+		// Convert bare mirror to working-tree repository
+		cfgCmd := exec.Command("git", "-C", destDir, "config", "core.bare", "false")
+		if out, err := cfgCmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("git config core.bare=false failed: %s: %w", string(out), err)
+		}
+
+		// Point HEAD at the correct branch without modifying the working tree.
+		// Working tree files (including uncommitted edits) were already unpacked by tar.
+		branch := "main"
+		if meta != nil && meta.Git != nil && meta.Git.Branch != "" && meta.Git.Branch != "HEAD" {
+			branch = meta.Git.Branch
+		}
+		// Use symbolic-ref to set HEAD to the branch without touching the working tree
+		symCmd := exec.Command("git", "-C", destDir, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+		if out, err := symCmd.CombinedOutput(); err != nil {
+			// Fallback: try checkout if symbolic-ref fails (e.g., detached HEAD)
+			checkoutCmd := exec.Command("git", "-C", destDir, "checkout", "-f", branch)
+			if out2, err2 := checkoutCmd.CombinedOutput(); err2 != nil {
+				return nil, fmt.Errorf("git HEAD alignment failed: %s / %s: %w", string(out), string(out2), err)
+			}
+		}
+
+		// Reset index to HEAD to reconcile with unpacked working tree files
+		resetCmd := exec.Command("git", "-C", destDir, "reset", "--mixed")
+		if out, err := resetCmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("git reset --mixed failed: %s: %w", string(out), err)
+		}
+
+		// Re-enable stash reflog if refs/stash was preserved
+		stashVerify := exec.Command("git", "-C", destDir, "rev-parse", "--verify", "refs/stash")
+		if stashOut, err := stashVerify.Output(); err == nil {
+			stashOID := strings.TrimSpace(string(stashOut))
+			if stashOID != "" {
+				stashMsg := "restored stash"
+				if msgOut, err := exec.Command("git", "-C", destDir, "log", "-1", "--format=%s", stashOID).Output(); err == nil {
+					trimmed := strings.TrimSpace(string(msgOut))
+					if trimmed != "" {
+						stashMsg = trimmed
+					}
+				}
+				_ = exec.Command("git", "-C", destDir, "update-ref", "-d", "refs/stash").Run()
+				_ = exec.Command("git", "-C", destDir, "stash", "store", "-m", stashMsg, stashOID).Run()
+			}
+		}
+
+		gitRestored = true
 
 		// Remove .castor directory
 		_ = os.RemoveAll(filepath.Join(destDir, ".castor"))

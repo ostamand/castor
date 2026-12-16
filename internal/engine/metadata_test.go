@@ -25,6 +25,7 @@ func TestMetadataPushAndRead(t *testing.T) {
 
 	meta := BuildMetadata(
 		"workstation", "rollmind.tar.zst.age", "workstation/user/projects/rollmind",
+		"projects/rollmind", true,
 		"/home/developer/projects/rollmind", "git", "user",
 		gitMeta, "zstd", 19, true, 88592384, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 	)

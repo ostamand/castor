@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/ostamand/castor/internal/sysinfo"
@@ -34,19 +35,21 @@ type SafetyConfig struct {
 }
 
 type SecurityConfig struct {
-	Encrypt          bool     `toml:"encrypt"`
-	EncryptionMethod string   `toml:"encryption_method"`
-	AgePublicKeys    []string `toml:"age_public_keys"`
-	AgePrivateKeyFile string  `toml:"age_private_key_file,omitempty"`
+	Encrypt           bool     `toml:"encrypt"`
+	EncryptionMethod  string   `toml:"encryption_method"`
+	AgePublicKeys     []string `toml:"age_public_keys"`
+	AgePrivateKeyFile string   `toml:"age_private_key_file,omitempty"`
+	ObfuscationSalt   string   `toml:"obfuscation_salt,omitempty"`
+	Obfuscate         *bool    `toml:"obfuscate,omitempty"`
 }
 
 type DestinationConfig struct {
-	Name     string `toml:"name"`
-	Provider string `toml:"provider"` // "gcs", "gdrive", "s3"
-	Bucket   string `toml:"bucket,omitempty"`
-	Location string `toml:"location,omitempty"`
-	Prefix   string `toml:"prefix,omitempty"`
-	Folder   string `toml:"folder,omitempty"` // For Google Drive e.g. "CastorLodge"
+	Name            string `toml:"name"`
+	Provider        string `toml:"provider"` // "gcs", "gdrive", "s3"
+	Bucket          string `toml:"bucket,omitempty"`
+	Location        string `toml:"location,omitempty"`
+	Prefix          string `toml:"prefix,omitempty"`
+	Folder          string `toml:"folder,omitempty"` // For Google Drive e.g. "CastorLodge"
 	Path            string `toml:"path,omitempty"`   // For local directory provider e.g. "/mnt/vault"
 	CredentialsFile string `toml:"credentials_file,omitempty"` // For service account key file (e.g. GCS)
 	Disabled        bool   `toml:"disabled,omitempty"`
@@ -61,6 +64,7 @@ type TargetConfig struct {
 	Namespace       string   `toml:"namespace,omitempty"` // Sub-namespace override
 	MaxSizeGB       float64  `toml:"max_size_gb,omitempty"`
 	Destinations    []string `toml:"destinations,omitempty"`
+	Obfuscate       *bool    `toml:"obfuscate,omitempty"`
 }
 
 type RulesConfig struct {
@@ -74,14 +78,20 @@ type RuleConfig struct {
 	Excludes []string `toml:"excludes"`
 }
 
-// DefaultConfigPath returns ~/.config/castor/config.toml
+// DefaultConfigPath returns ~/.config/castor/config.toml or the path specified in CASTOR_CONFIG
 func DefaultConfigPath() string {
+	if env := os.Getenv("CASTOR_CONFIG"); env != "" {
+		return env
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "castor", "config.toml")
 }
 
-// DefaultStatePath returns ~/.config/castor/state.json
+// DefaultStatePath returns ~/.config/castor/state.json or state.json alongside CASTOR_CONFIG
 func DefaultStatePath() string {
+	if env := os.Getenv("CASTOR_CONFIG"); env != "" {
+		return filepath.Join(filepath.Dir(env), "state.json")
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "castor", "state.json")
 }
@@ -117,6 +127,7 @@ func DefaultConfig() *Config {
 	}
 
 	showTips := true
+	obfuscateDefault := true
 	return &Config{
 		Namespace: host.DefaultNamespace,
 		ShowTips:  &showTips,
@@ -131,6 +142,7 @@ func DefaultConfig() *Config {
 			Encrypt:          true,
 			EncryptionMethod: "age",
 			AgePublicKeys:    []string{},
+			Obfuscate:        &obfuscateDefault,
 		},
 		Destinations: []DestinationConfig{},
 		Targets:      []TargetConfig{},
@@ -295,7 +307,15 @@ func SaveConfig(path string, cfg *Config) error {
 		return fmt.Errorf("failed to encode config to TOML: %w", err)
 	}
 
-	return os.WriteFile(path, data, 0644)
+	tmpFile := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpFile, path); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
 }
 
 // NormalizeTargetName converts a raw directory name into kebab-case.
@@ -381,4 +401,22 @@ func (c *Config) FindDestination(name string) (DestinationConfig, int, bool) {
 		}
 	}
 	return DestinationConfig{}, -1, false
+}
+
+// IsTargetObfuscated determines whether an individual target should have its cloud key obfuscated.
+// Returns false if encryption is disabled.
+// If the target has an explicit Obfuscate setting, that takes precedence.
+// If Security has an explicit Obfuscate setting, that applies.
+// Otherwise, defaults to true when encryption is enabled.
+func (c *Config) IsTargetObfuscated(t TargetConfig) bool {
+	if !c.Security.Encrypt {
+		return false
+	}
+	if t.Obfuscate != nil {
+		return *t.Obfuscate
+	}
+	if c.Security.Obfuscate != nil {
+		return *c.Security.Obfuscate
+	}
+	return true
 }

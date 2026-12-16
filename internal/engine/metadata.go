@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/ostamand/castor/internal/crypto"
@@ -17,6 +18,8 @@ type ArchiveMetadata struct {
 	Namespace    string      `json:"namespace"`
 	ArchiveName  string      `json:"archive_name"`
 	CanonicalKey string      `json:"canonical_key"`
+	TargetName   string      `json:"target_name,omitempty"`
+	Obfuscated   bool        `json:"obfuscated,omitempty"`
 	CreatedAt    time.Time   `json:"created_at"`
 	Host         HostMeta    `json:"host"`
 	Origin       OriginMeta  `json:"origin"`
@@ -38,11 +41,11 @@ type OriginMeta struct {
 }
 
 type GitMeta struct {
-	Commit            string `json:"commit"`
-	Branch            string `json:"branch"`
-	HasStash          bool   `json:"has_stash"`
-	Dirty             bool   `json:"dirty"`
-	UncommittedCount  int    `json:"uncommitted_files_count"`
+	Commit           string `json:"commit"`
+	Branch           string `json:"branch"`
+	HasStash         bool   `json:"has_stash"`
+	Dirty            bool   `json:"dirty"`
+	UncommittedCount int    `json:"uncommitted_files_count"`
 }
 
 type PayloadMeta struct {
@@ -56,7 +59,8 @@ type PayloadMeta struct {
 
 // BuildMetadata creates a populated ArchiveMetadata instance
 func BuildMetadata(
-	namespace, archiveName, canonicalKey, originPath, originType, scope string,
+	namespace, archiveName, canonicalKey, targetName string, obfuscated bool,
+	originPath, originType, scope string,
 	gitMeta *GitMeta,
 	compression string, compressionLevel int,
 	encrypted bool, uncompressedBytes int64, sha256Sum string,
@@ -73,6 +77,8 @@ func BuildMetadata(
 		Namespace:    namespace,
 		ArchiveName:  archiveName,
 		CanonicalKey: canonicalKey,
+		TargetName:   targetName,
+		Obfuscated:   obfuscated,
 		CreatedAt:    time.Now().UTC(),
 		Host: HostMeta{
 			Hostname: host.Hostname,
@@ -140,6 +146,10 @@ func ReadMetadata(r io.Reader, secretKey string, encrypted bool) (*ArchiveMetada
 	var meta ArchiveMetadata
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return nil, fmt.Errorf("failed to parse metadata JSON: %w", err)
+	}
+
+	if meta.TargetName == "" && meta.CanonicalKey != "" {
+		meta.TargetName = strings.TrimPrefix(meta.CanonicalKey, meta.Namespace+"/")
 	}
 
 	return &meta, nil

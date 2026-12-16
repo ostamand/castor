@@ -88,8 +88,11 @@ func SaveHistory(path string, history *RunHistory) error {
 	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
 		return err
 	}
-
-	return os.Rename(tmpFile, path)
+	if err := os.Rename(tmpFile, path); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
 }
 
 // AppendRun adds a run record and trims history to maxHistoryRuns

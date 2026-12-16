@@ -95,14 +95,8 @@ func DirectoryFingerprint(dirPath string, excludes []string) (string, int64, err
 		// Check exclusions
 		name := d.Name()
 		for _, ex := range excludes {
-			if matched, _ := filepath.Match(ex, name); matched {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.Contains(rel, ex) {
-				if d.IsDir() {
+			if matched, skipDir := matchExclude(rel, name, d.IsDir(), ex); matched {
+				if skipDir {
 					return filepath.SkipDir
 				}
 				return nil

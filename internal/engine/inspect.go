@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"github.com/klauspost/compress/zstd"
+	"github.com/ostamand/castor/internal/config"
 	"github.com/ostamand/castor/internal/crypto"
 	"github.com/ostamand/castor/internal/storage"
 )
@@ -26,31 +28,85 @@ type ArchiveEntry struct {
 	IsGitBundle bool        `json:"is_git_bundle"`
 }
 
-// locateRemoteArchive finds the remote archive and metadata object paths for a canonical key
-func locateRemoteArchive(ctx context.Context, prov storage.Provider, canonicalKey string) (string, string, error) {
-	dirScope := path.Dir(canonicalKey)
-	baseName := path.Base(canonicalKey)
+// LocateRemoteArchive finds the remote archive and metadata object paths for a target or canonical key
+func LocateRemoteArchive(ctx context.Context, prov storage.Provider, targetKey string, secretKey string) (string, string, error) {
+	return locateRemoteArchiveImpl(ctx, prov, targetKey, secretKey)
+}
 
-	objects, err := prov.List(ctx, canonicalKey)
+func locateRemoteArchive(ctx context.Context, prov storage.Provider, targetKey string, secretKey string) (string, string, error) {
+	return locateRemoteArchiveImpl(ctx, prov, targetKey, secretKey)
+}
+
+func locateRemoteArchiveImpl(ctx context.Context, prov storage.Provider, targetKey string, secretKey string) (string, string, error) {
+	cleanKey := strings.TrimPrefix(targetKey, "archives/")
+	dirScope := path.Dir(cleanKey)
+	baseName := path.Base(cleanKey)
+
+	// 1. Check direct path
+	archiveObj, metaObj, err := findObjectsByPrefix(ctx, prov, cleanKey)
+	if err == nil && archiveObj != "" {
+		return archiveObj, metaObj, nil
+	}
+
+	// 2. If cleanKey is not already in vault/, check if an obfuscated archive exists in vault/
+	if !strings.Contains(cleanKey, "/vault/") && !strings.HasPrefix(cleanKey, "vault/") {
+		salt := ""
+		if secretKey != "" {
+			if identity, err := age.ParseX25519Identity(strings.TrimSpace(secretKey)); err == nil {
+				salt = identity.Recipient().String()
+			}
+		}
+
+		parts := strings.Split(cleanKey, "/")
+		var candidateObfKeys []string
+		var candidateVaultDirs []string
+
+		if len(parts) > 1 {
+			ns1 := parts[0]
+			tName1 := strings.Join(parts[1:], "/")
+			candidateVaultDirs = append(candidateVaultDirs, path.Join(ns1, "vault"))
+			if salt != "" {
+				candidateObfKeys = append(candidateObfKeys, config.ObfuscatedCloudKey(ns1, tName1, salt))
+			}
+		}
+		if dirScope != "." && dirScope != "" {
+			candidateVaultDirs = append(candidateVaultDirs, path.Join(dirScope, "vault"))
+			if salt != "" {
+				candidateObfKeys = append(candidateObfKeys, config.ObfuscatedCloudKey(dirScope, baseName, salt))
+			}
+		}
+		candidateVaultDirs = append(candidateVaultDirs, "vault")
+		if salt != "" {
+			candidateObfKeys = append(candidateObfKeys, config.ObfuscatedCloudKey("", cleanKey, salt))
+		}
+
+		for _, obfKey := range candidateObfKeys {
+			aObj, mObj, err := findObjectsByPrefix(ctx, prov, obfKey)
+			if err == nil && aObj != "" {
+				return aObj, mObj, nil
+			}
+		}
+
+	}
+
+	return "", "", fmt.Errorf("archive not found for key '%s'", targetKey)
+}
+
+func findObjectsByPrefix(ctx context.Context, prov storage.Provider, prefix string) (string, string, error) {
+	objects, err := prov.List(ctx, prefix)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to locate archive '%s': %w", canonicalKey, err)
+		return "", "", err
 	}
 
 	var archiveObj, metaObj string
 	for _, obj := range objects {
 		cleanName := strings.TrimPrefix(obj.Name, "archives/")
-		if strings.HasPrefix(cleanName, canonicalKey+".tar") {
+		if strings.HasPrefix(cleanName, prefix+".tar") {
 			archiveObj = cleanName
-		} else if strings.HasPrefix(cleanName, canonicalKey+".meta") {
+		} else if strings.HasPrefix(cleanName, prefix+".meta") {
 			metaObj = cleanName
 		}
 	}
-
-	if archiveObj == "" {
-		archiveObj = path.Join(dirScope, baseName+".tar.zst.age")
-		metaObj = path.Join(dirScope, baseName+".meta.json.age")
-	}
-
 	return archiveObj, metaObj, nil
 }
 
@@ -125,7 +181,7 @@ func (m *multiCloser) Close() error {
 
 // InspectArchive inspects the contents of a remote archive in memory without extracting to disk
 func InspectArchive(ctx context.Context, prov storage.Provider, canonicalKey string, secretKey string, pattern string) ([]ArchiveEntry, *ArchiveMetadata, error) {
-	archiveObj, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey)
+	archiveObj, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,7 +243,7 @@ func InspectArchive(ctx context.Context, prov storage.Provider, canonicalKey str
 // CatFileFromArchive streams a single file from the remote archive directly to the provided writer,
 // terminating the network stream immediately once the file is fully transferred.
 func CatFileFromArchive(ctx context.Context, prov storage.Provider, canonicalKey string, targetFilePath string, secretKey string, w io.Writer) (*tar.Header, error) {
-	archiveObj, _, err := locateRemoteArchive(ctx, prov, canonicalKey)
+	archiveObj, _, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey)
 	if err != nil {
 		return nil, err
 	}

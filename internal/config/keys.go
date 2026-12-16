@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"strings"
 
@@ -20,6 +23,39 @@ func CanonicalCloudKey(namespace string, targetName string) string {
 		return namespace
 	}
 	return targetName
+}
+
+// ObfuscatedCloudKey returns an anonymous deterministic remote storage path for a target.
+// Format: <namespace>/vault/<hmac-hex[:16]>
+// Uses HMAC-SHA256 keyed by saltKey + ":" + namespace.
+func ObfuscatedCloudKey(namespace, targetName, saltKey string) string {
+	cleanNs := strings.Trim(namespace, "/")
+	cleanTarget := strings.Trim(targetName, "/")
+	hmacKey := []byte(saltKey + ":" + cleanNs)
+	h := hmac.New(sha256.New, hmacKey)
+	h.Write([]byte(cleanTarget))
+	hashHex := hex.EncodeToString(h.Sum(nil))[:16]
+
+	if cleanNs != "" {
+		return cleanNs + "/vault/" + hashHex
+	}
+	return "vault/" + hashHex
+}
+
+// TargetCloudKey returns the effective remote storage path for a target based on its obfuscation setting.
+func TargetCloudKey(cfg *Config, target TargetConfig) string {
+	if cfg != nil && cfg.IsTargetObfuscated(target) {
+		salt := cfg.Security.ObfuscationSalt
+		if salt == "" && len(cfg.Security.AgePublicKeys) > 0 {
+			salt = cfg.Security.AgePublicKeys[0]
+		}
+		return ObfuscatedCloudKey(cfg.Namespace, target.Name, salt)
+	}
+	ns := ""
+	if cfg != nil {
+		ns = cfg.Namespace
+	}
+	return CanonicalCloudKey(ns, target.Name)
 }
 
 // ArchiveFileName returns the full archive file name, e.g. rollmind.tar.zst.age
@@ -98,4 +134,44 @@ func ResolveCanonicalKey(identifier string, namespace string, targets []TargetCo
 
 	// Fallback: prepend namespace
 	return CanonicalCloudKey(namespace, cleanID)
+}
+
+// ResolveTargetCloudKey maps an identifier (target name, local path, or cloud key) to its remote storage cloud key.
+func ResolveTargetCloudKey(identifier string, cfg *Config) string {
+	if cfg == nil {
+		return identifier
+	}
+	cleanID := CleanArchiveKey(strings.TrimSpace(identifier))
+	salt := cfg.Security.ObfuscationSalt
+	if salt == "" && len(cfg.Security.AgePublicKeys) > 0 {
+		salt = cfg.Security.AgePublicKeys[0]
+	}
+
+	for _, t := range cfg.Targets {
+		// Match by target name
+		if t.Name == cleanID {
+			return TargetCloudKey(cfg, t)
+		}
+		// Match by local path
+		if filepath.Clean(sysinfo.ExpandHome(t.Path)) == filepath.Clean(sysinfo.ExpandHome(cleanID)) {
+			return TargetCloudKey(cfg, t)
+		}
+		// Match by canonical key
+		if CanonicalCloudKey(cfg.Namespace, t.Name) == cleanID {
+			return TargetCloudKey(cfg, t)
+		}
+		// Match by obfuscated cloud key
+		if ObfuscatedCloudKey(cfg.Namespace, t.Name, salt) == cleanID {
+			return TargetCloudKey(cfg, t)
+		}
+		// Match by base target name
+		if filepath.Base(t.Name) == cleanID || strings.HasSuffix(t.Name, "/"+cleanID) {
+			return TargetCloudKey(cfg, t)
+		}
+	}
+
+	if strings.HasPrefix(cleanID, cfg.Namespace+"/") {
+		return cleanID
+	}
+	return CanonicalCloudKey(cfg.Namespace, cleanID)
 }

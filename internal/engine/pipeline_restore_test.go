@@ -225,3 +225,32 @@ func TestEndToEndPipelineAndRestore(t *testing.T) {
 		t.Errorf("stash recovery failed: %s (%v)", string(recoveredWip), err)
 	}
 }
+
+func TestSymlinkTraversalProtection(t *testing.T) {
+	// Verify isPathSafe helper blocks path traversal
+	baseDir := filepath.Join(os.TempDir(), "castor-restore-safe")
+
+	safeCases := []string{
+		filepath.Join(baseDir, "file.txt"),
+		filepath.Join(baseDir, "sub", "file.txt"),
+		baseDir,
+	}
+	for _, p := range safeCases {
+		if !isPathSafe(baseDir, p) {
+			t.Errorf("expected %q to be safe under %q", p, baseDir)
+		}
+	}
+
+	dangerousCases := []string{
+		filepath.Join(baseDir, "..", "escape.txt"),
+		filepath.Join(baseDir, "..", "..", "etc", "passwd"),
+		"/etc/passwd",
+		os.TempDir(),
+	}
+	for _, p := range dangerousCases {
+		if isPathSafe(baseDir, p) {
+			t.Errorf("expected %q to be rejected under %q", p, baseDir)
+		}
+	}
+}
+

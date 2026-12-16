@@ -2,6 +2,7 @@ package engine
 
 import (
 	"archive/tar"
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -70,14 +71,8 @@ func ArchiveTarget(w io.Writer, target config.TargetConfig, rules config.RulesCo
 
 		// Apply exclusion rules
 		for _, ex := range excludes {
-			if matched, _ := filepath.Match(ex, name); matched {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.Contains(rel, ex) {
-				if d.IsDir() {
+			if matched, skipDir := matchExclude(rel, name, d.IsDir(), ex); matched {
+				if skipDir {
 					return filepath.SkipDir
 				}
 				return nil
@@ -158,7 +153,7 @@ func ArchiveTarget(w io.Writer, target config.TargetConfig, rules config.RulesCo
 	return totalUncompressed, gitMeta, nil
 }
 
-// writeGitBundle creates a complete git bundle including stashes and writes it into tar
+// writeGitBundle creates a complete git bundle including stashes and streams it directly into tar
 func writeGitBundle(tw *tar.Writer, repoPath string) (int64, *GitMeta, error) {
 	_, gitMeta, err := GitFingerprint(repoPath)
 	if err != nil {
@@ -168,7 +163,45 @@ func writeGitBundle(tw *tar.Writer, repoPath string) (int64, *GitMeta, error) {
 		return 0, gitMeta, nil
 	}
 
-	// Create temp file for git bundle
+	args := []string{"bundle", "create", "-", "--all"}
+	if gitMeta.HasStash {
+		args = append(args, "refs/stash")
+	}
+
+	// Stream git bundle into memory buffer to determine size for tar header
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repoPath
+	var buf bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		// Fallback: git bundle create - is not supported on older Git versions
+		return writeGitBundleFallback(tw, repoPath, gitMeta)
+	}
+
+	if buf.Len() == 0 {
+		return 0, gitMeta, nil
+	}
+
+	header := &tar.Header{
+		Name:     ".castor/repo.bundle",
+		Mode:     0644,
+		Size:     int64(buf.Len()),
+		Typeflag: tar.TypeReg,
+	}
+
+	if err := tw.WriteHeader(header); err != nil {
+		return 0, nil, err
+	}
+
+	n, err := io.Copy(tw, &buf)
+	return n, gitMeta, err
+}
+
+// writeGitBundleFallback uses a temp file for Git versions that don't support stdout bundling
+func writeGitBundleFallback(tw *tar.Writer, repoPath string, gitMeta *GitMeta) (int64, *GitMeta, error) {
 	tmpFile, err := os.CreateTemp("", "castor-bundle-*.bundle")
 	if err != nil {
 		return 0, nil, err
@@ -381,3 +414,21 @@ func estimateGitBundleBytes(gitDirPath string) int64 {
 	}
 	return dirTotalBytes(gitDirPath)
 }
+
+func matchExclude(rel, name string, isDir bool, ex string) (matched bool, skipDir bool) {
+	if m, _ := filepath.Match(ex, name); m {
+		return true, isDir
+	}
+	// Check path segments in relative path
+	slashRel := filepath.ToSlash(rel)
+	for _, part := range strings.Split(slashRel, "/") {
+		if part == "" {
+			continue
+		}
+		if m, _ := filepath.Match(ex, part); m {
+			return true, isDir
+		}
+	}
+	return false, false
+}
+

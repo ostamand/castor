@@ -70,7 +70,7 @@ func CompareTargetWithRemote(
 	}
 
 	// 1. Locate and read remote metadata
-	_, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey)
+	_, metaObj, err := locateRemoteArchive(ctx, prov, canonicalKey, secretKey)
 	if err == nil && metaObj != "" {
 		if metaR, err := prov.NewReader(ctx, metaObj); err == nil {
 			meta, _ := ReadMetadata(metaR, secretKey, strings.HasSuffix(metaObj, ".age"))

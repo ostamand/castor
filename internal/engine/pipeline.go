@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -19,9 +20,11 @@ import (
 type ArchiveResult struct {
 	TargetName        string
 	CanonicalKey      string
+	CloudKey          string
 	OriginPath        string
 	Fingerprint       string
 	Skipped           bool
+	Migrated          bool
 	UncompressedBytes int64
 	CipherBytes       int64
 	ArchiveSHA256     string
@@ -32,6 +35,26 @@ type ArchiveResult struct {
 
 // ProgressFunc reports live bytes streamed to the dashboard
 type ProgressFunc func(targetName string, bytesStreamed int64, done bool)
+
+// ErrArchiveTooLarge is returned when the ciphertext exceeds the configured size ceiling.
+// It trips mid-stream so the upload is aborted instead of completed and then rejected.
+var ErrArchiveTooLarge = errors.New("archive exceeds size ceiling")
+
+// boundedWriter enforces the archive size circuit breaker inside the stream
+type boundedWriter struct {
+	w       io.Writer
+	limit   int64
+	written int64
+}
+
+func (b *boundedWriter) Write(p []byte) (int, error) {
+	if b.limit > 0 && b.written+int64(len(p)) > b.limit {
+		return 0, ErrArchiveTooLarge
+	}
+	n, err := b.w.Write(p)
+	b.written += int64(n)
+	return n, err
+}
 
 // StreamArchive streams a target workspace in memory directly to all active destinations
 func StreamArchive(
@@ -44,12 +67,14 @@ func StreamArchive(
 	start := time.Now()
 	targetPath := sysinfo.ExpandHome(target.Path)
 
-	// 1. Resolve canonical cloud key
+	// 1. Resolve canonical cloud key and effective cloud storage key
 	canonicalKey := config.CanonicalCloudKey(cfg.Namespace, target.Name)
 	targetName := target.Name
 	if targetName == "" {
 		targetName = path.Base(canonicalKey)
 	}
+	cloudKey := config.TargetCloudKey(cfg, target)
+	isObfuscated := cfg.IsTargetObfuscated(target)
 
 	// 2. Compute fingerprint
 	var fingerprint string
@@ -90,10 +115,10 @@ func StreamArchive(
 	if compression == "" {
 		compression = "zstd"
 	}
-	archiveFileName := config.ArchiveFileName(path.Base(canonicalKey), compression, cfg.Security.Encrypt)
-	metaFileName := config.MetadataFileName(path.Base(canonicalKey), cfg.Security.Encrypt)
+	archiveFileName := config.ArchiveFileName(path.Base(cloudKey), compression, cfg.Security.Encrypt)
+	metaFileName := config.MetadataFileName(path.Base(cloudKey), cfg.Security.Encrypt)
 
-	dirScope := path.Dir(canonicalKey)
+	dirScope := path.Dir(cloudKey)
 	archiveRemotePath := path.Join(dirScope, archiveFileName)
 	metaRemotePath := path.Join(dirScope, metaFileName)
 
@@ -106,22 +131,41 @@ func StreamArchive(
 		}
 		w, err := prov.NewWriter(ctx, archiveRemotePath)
 		if err != nil {
+			for _, opened := range namedWriters {
+				_ = storage.AbortWriter(opened.Writer)
+			}
 			return nil, fmt.Errorf("failed to open destination writer for '%s': %w", dest.Name, err)
 		}
 		namedWriters = append(namedWriters, storage.NamedWriter{Name: dest.Name, Writer: w})
 	}
 
 	multiWriter := storage.NewMultiDestinationWriter(namedWriters)
-	hasher := crypto.NewStreamHasher(multiWriter)
+
+	// Circuit breaker: enforce the ciphertext ceiling inside the stream so an
+	// oversized archive is aborted early rather than fully uploaded and then rejected
+	maxGB := target.MaxSizeGB
+	if maxGB <= 0 {
+		maxGB = cfg.Safety.MaxArchiveSizeGB
+	}
+	var maxBytes int64
+	if maxGB > 0 {
+		maxBytes = int64(maxGB * 1024 * 1024 * 1024)
+	}
+	bounded := &boundedWriter{w: multiWriter, limit: maxBytes}
+	hasher := crypto.NewStreamHasher(bounded)
 
 	// 6. Pipeline: Archive -> Tar -> Zstd -> Age -> MultiWriter
 	var ageWriter io.Closer = nil
 	currentWriter := io.Writer(hasher)
 
-	if cfg.Security.Encrypt && len(cfg.Security.AgePublicKeys) > 0 {
+	if cfg.Security.Encrypt {
+		if len(cfg.Security.AgePublicKeys) == 0 {
+			_ = multiWriter.Abort()
+			return nil, fmt.Errorf("security.encrypt is enabled but no age_public_keys are configured; refusing to upload plaintext")
+		}
 		aw, err := crypto.EncryptStream(hasher, cfg.Security.AgePublicKeys)
 		if err != nil {
-			_ = multiWriter.Close()
+			_ = multiWriter.Abort()
 			return nil, fmt.Errorf("failed to initialize Age encryption: %w", err)
 		}
 		ageWriter = aw
@@ -135,10 +179,10 @@ func StreamArchive(
 	}
 	zstdWriter, err := zstd.NewWriter(currentWriter, zstd.WithEncoderLevel(zLevel))
 	if err != nil {
+		_ = multiWriter.Abort()
 		if ageWriter != nil {
 			_ = ageWriter.Close()
 		}
-		_ = multiWriter.Close()
 		return nil, fmt.Errorf("failed to initialize zstd compressor: %w", err)
 	}
 
@@ -166,24 +210,44 @@ func StreamArchive(
 		gitMeta = packedGitMeta
 	}
 
-	// Flush and close compression and encryption streams
-	closeZstdErr := zstdWriter.Close()
-	var closeAgeErr error
-	if ageWriter != nil {
-		closeAgeErr = ageWriter.Close()
+	// Flush compression and encryption trailers. If archiving already failed,
+	// abort every destination first so no partial payload can be committed over
+	// the previous good archive; the trailer writes then harmlessly fail.
+	var closeZstdErr, closeAgeErr, closeMultiErr error
+	if archiveErr != nil {
+		_ = multiWriter.Abort()
+		_ = zstdWriter.Close()
+		if ageWriter != nil {
+			_ = ageWriter.Close()
+		}
+	} else {
+		closeZstdErr = zstdWriter.Close()
+		if ageWriter != nil {
+			closeAgeErr = ageWriter.Close()
+		}
+		if closeZstdErr != nil || closeAgeErr != nil {
+			_ = multiWriter.Abort()
+		} else {
+			closeMultiErr = multiWriter.Close()
+		}
 	}
-	closeMultiErr := multiWriter.Close()
 
 	close(doneProgress)
 
+	for _, e := range []error{archiveErr, closeZstdErr, closeAgeErr} {
+		if errors.Is(e, ErrArchiveTooLarge) {
+			return nil, fmt.Errorf("circuit breaker tripped: ciphertext exceeded ceiling (%.2f GB) after %.2f GB; upload aborted, previous archive left intact: %w",
+				maxGB, float64(hasher.BytesWritten())/(1024*1024*1024), ErrArchiveTooLarge)
+		}
+	}
 	if archiveErr != nil {
-		return nil, fmt.Errorf("archiving failed: %w", archiveErr)
+		return nil, fmt.Errorf("archiving failed (upload aborted, previous archive left intact): %w", archiveErr)
 	}
 	if closeZstdErr != nil {
-		return nil, fmt.Errorf("failed to flush compression: %w", closeZstdErr)
+		return nil, fmt.Errorf("failed to flush compression (upload aborted): %w", closeZstdErr)
 	}
 	if closeAgeErr != nil {
-		return nil, fmt.Errorf("failed to finalize Age encryption: %w", closeAgeErr)
+		return nil, fmt.Errorf("failed to finalize Age encryption (upload aborted): %w", closeAgeErr)
 	}
 	if closeMultiErr != nil {
 		// All destinations failed to write/close the archive payload
@@ -192,19 +256,6 @@ func StreamArchive(
 
 	cipherBytes := hasher.BytesWritten()
 	sha256Sum := hasher.SHA256()
-
-	// Circuit breaker check
-	maxGB := target.MaxSizeGB
-	if maxGB <= 0 {
-		maxGB = cfg.Safety.MaxArchiveSizeGB
-	}
-	if maxGB > 0 {
-		maxBytes := int64(maxGB * 1024 * 1024 * 1024)
-		if cipherBytes > maxBytes {
-			return nil, fmt.Errorf("circuit breaker tripped: archive size (%.2f GB) exceeds ceiling (%.2f GB)",
-				float64(cipherBytes)/(1024*1024*1024), maxGB)
-		}
-	}
 
 	// 7. Write Sidecar Metadata Manifest (.meta.json.age)
 	// Only attempt writing metadata to destinations that successfully received the archive payload
@@ -230,12 +281,13 @@ func StreamArchive(
 			scope = "system"
 		}
 		meta := BuildMetadata(
-			cfg.Namespace, archiveFileName, canonicalKey, targetPath, target.Type, scope,
+			cfg.Namespace, archiveFileName, cloudKey, targetName, isObfuscated,
+			targetPath, target.Type, scope,
 			gitMeta, compression, cfg.Performance.CompressionLevel,
 			cfg.Security.Encrypt, uncompressedBytes, sha256Sum,
 		)
 		if pushErr := PushMetadata(ctx, metaMulti, meta, cfg.Security.AgePublicKeys); pushErr != nil {
-			_ = metaMulti.Close()
+			_ = metaMulti.Abort()
 			for _, nw := range metaNamedWriters {
 				if destErrors[nw.Name] == nil {
 					destErrors[nw.Name] = fmt.Errorf("failed to write metadata manifest: %w", pushErr)
@@ -265,6 +317,29 @@ func StreamArchive(
 		return nil, fmt.Errorf("all destinations failed: %s", strings.Join(errList, "; "))
 	}
 
+	// Clean up alternate archive if transitioning between plain and obfuscated
+	alternateKey := canonicalKey
+	if !isObfuscated {
+		salt := ""
+		if len(cfg.Security.AgePublicKeys) > 0 {
+			salt = cfg.Security.AgePublicKeys[0]
+		}
+		alternateKey = config.ObfuscatedCloudKey(cfg.Namespace, targetName, salt)
+	}
+	if alternateKey != cloudKey {
+		altArchiveFile := config.ArchiveFileName(path.Base(alternateKey), compression, cfg.Security.Encrypt)
+		altMetaFile := config.MetadataFileName(path.Base(alternateKey), cfg.Security.Encrypt)
+		altArchiveRemotePath := path.Join(path.Dir(alternateKey), altArchiveFile)
+		altMetaRemotePath := path.Join(path.Dir(alternateKey), altMetaFile)
+
+		for _, dName := range succeededDests {
+			if prov, ok := providers[dName]; ok {
+				_ = prov.Delete(ctx, altArchiveRemotePath)
+				_ = prov.Delete(ctx, altMetaRemotePath)
+			}
+		}
+	}
+
 	var streamedNames []string
 	for _, dest := range activeDests {
 		streamedNames = append(streamedNames, dest.Name)
@@ -273,6 +348,7 @@ func StreamArchive(
 	return &ArchiveResult{
 		TargetName:        targetName,
 		CanonicalKey:      canonicalKey,
+		CloudKey:          cloudKey,
 		OriginPath:        targetPath,
 		Fingerprint:       fingerprint,
 		Skipped:           false,

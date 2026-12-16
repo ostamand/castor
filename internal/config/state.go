@@ -21,6 +21,7 @@ type SyncState struct {
 type TargetState struct {
 	Fingerprint  string                      `json:"fingerprint"`
 	LastPush     time.Time                   `json:"last_push"`
+	CloudKey     string                      `json:"cloud_key,omitempty"`
 	Destinations map[string]DestinationState `json:"destinations"`
 }
 
@@ -83,8 +84,11 @@ func SaveState(path string, state *SyncState) error {
 	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
 		return err
 	}
-
-	return os.Rename(tmpFile, path)
+	if err := os.Rename(tmpFile, path); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
 }
 
 // GetTarget returns the TargetState for a given canonical key
@@ -92,7 +96,20 @@ func (s *SyncState) GetTarget(canonicalKey string) (TargetState, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	t, ok := s.Targets[canonicalKey]
-	return t, ok
+	if !ok {
+		return TargetState{}, false
+	}
+	// Deep-copy the Destinations map to prevent data races on shared references
+	copy := TargetState{
+		Fingerprint:  t.Fingerprint,
+		LastPush:     t.LastPush,
+		CloudKey:     t.CloudKey,
+		Destinations: make(map[string]DestinationState, len(t.Destinations)),
+	}
+	for k, v := range t.Destinations {
+		copy.Destinations[k] = v
+	}
+	return copy, true
 }
 
 // SetTarget updates the TargetState for a given canonical key
