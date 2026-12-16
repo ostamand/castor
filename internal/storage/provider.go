@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +33,26 @@ type Provider interface {
 	Close() error
 }
 
+// errUploadAborted signals a deliberately discarded upload to pipe/stream based writers
+var errUploadAborted = errors.New("upload aborted")
+
+// Aborter is an optional interface for writers that can discard an in-flight
+// upload without committing anything to the destination. Writers that don't
+// implement it are simply closed (see AbortWriter).
+type Aborter interface {
+	Abort() error
+}
+
+// AbortWriter discards an in-flight upload. If the writer implements Aborter the
+// partial payload is dropped and the previous object (if any) is left untouched;
+// otherwise it falls back to Close.
+func AbortWriter(w io.WriteCloser) error {
+	if a, ok := w.(Aborter); ok {
+		return a.Abort()
+	}
+	return w.Close()
+}
+
 // Mover is an optional interface for storage providers that support
 // server-side or filesystem-level fast moves/renames without downloading
 // and re-uploading bytes over the network.
@@ -53,7 +74,10 @@ func NewProviderFromConfig(ctx context.Context, dest config.DestinationConfig) (
 		opts := []option.ClientOption{option.WithCredentialsFile(keyPath)}
 		return NewGCSProvider(ctx, dest.Name, dest.Bucket, dest.Prefix, opts...)
 	case "gdrive":
-		opts, _ := auth.GetGoogleClientOptions(ctx)
+		opts, err := auth.GetGoogleClientOptions(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("Google Drive destination '%s' requires authentication: %w (run 'castor auth login')", dest.Name, err)
+		}
 		return NewGDriveProvider(ctx, dest.Name, dest.Folder, opts...)
 	case "dropbox", "dbx":
 		client, err := auth.GetDropboxClient(ctx)

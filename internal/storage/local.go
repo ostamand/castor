@@ -43,7 +43,60 @@ func (l *LocalProvider) Type() string {
 
 func (l *LocalProvider) resolvePath(objectName string) string {
 	clean := strings.TrimPrefix(objectName, "archives/")
-	return filepath.Join(l.basePath, clean)
+	// Sanitize to prevent path traversal: Clean with leading / strips ..
+	sanitized := filepath.Clean("/" + clean)
+	sanitized = strings.TrimPrefix(sanitized, "/")
+	resolved := filepath.Join(l.basePath, sanitized)
+	// Final containment check
+	if !strings.HasPrefix(resolved, l.basePath+string(filepath.Separator)) && resolved != l.basePath {
+		return filepath.Join(l.basePath, "_invalid_path")
+	}
+	return resolved
+}
+
+// localWriter streams into a temp file next to the final object and atomically
+// renames it into place on Close, so a failed or interrupted push never clobbers
+// the previous archive.
+type localWriter struct {
+	f       *os.File
+	tmpPath string
+	target  string
+	done    bool
+}
+
+func (w *localWriter) Write(p []byte) (int, error) {
+	return w.f.Write(p)
+}
+
+func (w *localWriter) Close() error {
+	if w.done {
+		return nil
+	}
+	w.done = true
+	if err := w.f.Sync(); err != nil {
+		_ = w.f.Close()
+		_ = os.Remove(w.tmpPath)
+		return fmt.Errorf("failed to sync '%s': %w", w.tmpPath, err)
+	}
+	if err := w.f.Close(); err != nil {
+		_ = os.Remove(w.tmpPath)
+		return fmt.Errorf("failed to close '%s': %w", w.tmpPath, err)
+	}
+	if err := os.Rename(w.tmpPath, w.target); err != nil {
+		_ = os.Remove(w.tmpPath)
+		return fmt.Errorf("failed to commit '%s': %w", w.target, err)
+	}
+	return nil
+}
+
+// Abort discards the temp file, leaving any previous object untouched.
+func (w *localWriter) Abort() error {
+	if w.done {
+		return nil
+	}
+	w.done = true
+	_ = w.f.Close()
+	return os.Remove(w.tmpPath)
 }
 
 func (l *LocalProvider) NewWriter(ctx context.Context, objectName string) (io.WriteCloser, error) {
@@ -51,11 +104,16 @@ func (l *LocalProvider) NewWriter(ctx context.Context, objectName string) (io.Wr
 	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return nil, fmt.Errorf("failed to create parent directories for '%s': %w", target, err)
 	}
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	f, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".castor-tmp-*")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create object file '%s': %w", target, err)
+		return nil, fmt.Errorf("failed to create temp file for '%s': %w", target, err)
 	}
-	return f, nil
+	if err := f.Chmod(0644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, fmt.Errorf("failed to set permissions on '%s': %w", f.Name(), err)
+	}
+	return &localWriter{f: f, tmpPath: f.Name(), target: target}, nil
 }
 
 func (l *LocalProvider) NewReader(ctx context.Context, objectName string) (io.ReadCloser, error) {
@@ -114,6 +172,10 @@ func (l *LocalProvider) List(ctx context.Context, prefix string) ([]ObjectInfo, 
 			return nil
 		}
 
+		if strings.Contains(d.Name(), ".castor-tmp-") {
+			return nil // in-flight upload, not a committed object
+		}
+
 		if cleanPrefix == "" || strings.HasPrefix(normRel, cleanPrefix) || strings.HasPrefix(slashRel, cleanPrefix) {
 			info, err := d.Info()
 			if err != nil {
@@ -170,6 +232,9 @@ func (l *LocalProvider) Move(ctx context.Context, oldName, newName string) error
 	defer out.Close()
 
 	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = in.Close()
+		_ = os.Remove(dst)
 		return fmt.Errorf("failed copying '%s' to '%s': %w", src, dst, err)
 	}
 	_ = in.Close()

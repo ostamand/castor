@@ -41,10 +41,23 @@ func (g *GCSProvider) Type() string { return "gcs" }
 // fullPath prefixes the object name with the configured prefix
 func (g *GCSProvider) fullPath(objectName string) string {
 	clean := strings.TrimPrefix(objectName, "/")
+	// Sanitize to prevent path traversal
+	sanitized := path.Clean("/" + clean)
+	sanitized = strings.TrimPrefix(sanitized, "/")
 	if g.prefix != "" {
-		return path.Join(g.prefix, clean)
+		return path.Join(g.prefix, sanitized)
 	}
-	return clean
+	return sanitized
+}
+
+// gcsWriter wraps the GCS resumable writer so an aborted push never finalizes the object
+type gcsWriter struct {
+	*storage.Writer
+}
+
+// Abort cancels the resumable upload; the previous object version is left untouched
+func (w *gcsWriter) Abort() error {
+	return w.Writer.CloseWithError(errUploadAborted)
 }
 
 // NewWriter streams an object directly into GCS
@@ -52,7 +65,7 @@ func (g *GCSProvider) NewWriter(ctx context.Context, objectName string) (io.Writ
 	objPath := g.fullPath(objectName)
 	w := g.client.Bucket(g.bucketName).Object(objPath).NewWriter(ctx)
 	w.ContentType = "application/octet-stream"
-	return w, nil
+	return &gcsWriter{Writer: w}, nil
 }
 
 // NewReader streams an object down from GCS

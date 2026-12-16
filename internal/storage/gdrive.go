@@ -14,6 +14,11 @@ import (
 	"google.golang.org/api/option"
 )
 
+// escapeGDriveQuery escapes single quotes for the Google Drive API query parameter
+func escapeGDriveQuery(s string) string {
+	return strings.ReplaceAll(s, "'", "\\'")
+}
+
 // GDriveProvider implements storage.Provider for Google Drive REST API v3
 type GDriveProvider struct {
 	name         string
@@ -53,6 +58,13 @@ func (g *GDriveProvider) Type() string { return "gdrive" }
 
 // resolveOrCreateHierarchy resolves or creates nested folders relative to parentID
 func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID, relPath string) (string, error) {
+	return g.resolveFolderHierarchy(ctx, parentID, relPath, true)
+}
+
+// resolveFolderHierarchy resolves nested folders relative to parentID.
+// If createIfMissing is true, missing directories are created dynamically.
+// If createIfMissing is false, it returns ("", nil) without creating any folders if the path doesn't exist.
+func (g *GDriveProvider) resolveFolderHierarchy(ctx context.Context, parentID, relPath string, createIfMissing bool) (string, error) {
 	clean := strings.Trim(relPath, "/")
 	if clean == "" || clean == "." {
 		return parentID, nil
@@ -66,17 +78,19 @@ func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID,
 	}
 	g.cacheMu.RUnlock()
 
-	// Acquire hierarchyMu so concurrent workers don't race on folder creation
-	g.hierarchyMu.Lock()
-	defer g.hierarchyMu.Unlock()
+	if createIfMissing {
+		// Acquire hierarchyMu so concurrent workers don't race on folder creation
+		g.hierarchyMu.Lock()
+		defer g.hierarchyMu.Unlock()
 
-	// Re-check cache after acquiring lock
-	g.cacheMu.RLock()
-	if cachedID, ok := g.folderCache[cacheKey]; ok {
+		// Re-check cache after acquiring lock
+		g.cacheMu.RLock()
+		if cachedID, ok := g.folderCache[cacheKey]; ok {
+			g.cacheMu.RUnlock()
+			return cachedID, nil
+		}
 		g.cacheMu.RUnlock()
-		return cachedID, nil
 	}
-	g.cacheMu.RUnlock()
 
 	parts := strings.Split(clean, "/")
 	currentParent := parentID
@@ -95,7 +109,7 @@ func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID,
 			continue
 		}
 
-		q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType = 'application/vnd.google-apps.folder' and trashed = false", currentParent, part)
+		q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType = 'application/vnd.google-apps.folder' and trashed = false", currentParent, escapeGDriveQuery(part))
 		res, err := g.service.Files.List().Q(q).Fields("files(id)").Context(ctx).Do()
 		if err != nil {
 			return "", err
@@ -104,7 +118,7 @@ func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID,
 		if len(res.Files) > 0 {
 			currentParent = res.Files[0].Id
 			// If duplicate folders exist under this parent, consolidate them into the canonical folder
-			if len(res.Files) > 1 {
+			if len(res.Files) > 1 && createIfMissing {
 				for _, dup := range res.Files[1:] {
 					children, err := g.service.Files.List().Q(fmt.Sprintf("'%s' in parents and trashed = false", dup.Id)).Fields("files(id)").Context(ctx).Do()
 					if err == nil {
@@ -116,6 +130,9 @@ func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID,
 				}
 			}
 		} else {
+			if !createIfMissing {
+				return "", nil
+			}
 			folder, err := g.service.Files.Create(&drive.File{
 				Name:     part,
 				MimeType: "application/vnd.google-apps.folder",
@@ -139,8 +156,9 @@ func (g *GDriveProvider) resolveOrCreateHierarchy(ctx context.Context, parentID,
 	return currentParent, nil
 }
 
-// resolveTargetFolder resolves the target's subfolder structure under rootFolderID
-func (g *GDriveProvider) resolveTargetFolder(ctx context.Context, objectName string) (parentFolderID string, fileName string, err error) {
+// resolveTargetFolder resolves the target's subfolder structure under rootFolderID.
+// If createIfMissing is false, it returns ("", fileName, nil) if the folder does not exist.
+func (g *GDriveProvider) resolveTargetFolder(ctx context.Context, objectName string, createIfMissing bool) (parentFolderID string, fileName string, err error) {
 	clean := strings.Trim(objectName, "/")
 	dirPart := path.Dir(clean)
 	fileName = path.Base(clean)
@@ -149,7 +167,7 @@ func (g *GDriveProvider) resolveTargetFolder(ctx context.Context, objectName str
 		return g.rootFolderID, fileName, nil
 	}
 
-	folderID, err := g.resolveOrCreateHierarchy(ctx, g.rootFolderID, dirPart)
+	folderID, err := g.resolveFolderHierarchy(ctx, g.rootFolderID, dirPart, createIfMissing)
 	if err != nil {
 		return "", "", err
 	}
@@ -158,7 +176,7 @@ func (g *GDriveProvider) resolveTargetFolder(ctx context.Context, objectName str
 
 // findFileID looks for a non-folder file with the given name inside parentFolderID
 func (g *GDriveProvider) findFileID(ctx context.Context, parentID, name string) (string, error) {
-	q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType != 'application/vnd.google-apps.folder' and trashed = false", parentID, name)
+	q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType != 'application/vnd.google-apps.folder' and trashed = false", parentID, escapeGDriveQuery(name))
 	res, err := g.service.Files.List().Q(q).Fields("files(id)").Context(ctx).Do()
 	if err != nil {
 		return "", err
@@ -172,6 +190,7 @@ func (g *GDriveProvider) findFileID(ctx context.Context, parentID, name string) 
 type gdriveWriter struct {
 	pw       *io.PipeWriter
 	doneChan chan error
+	done     bool
 }
 
 func (w *gdriveWriter) Write(p []byte) (int, error) {
@@ -179,15 +198,31 @@ func (w *gdriveWriter) Write(p []byte) (int, error) {
 }
 
 func (w *gdriveWriter) Close() error {
+	if w.done {
+		return nil
+	}
+	w.done = true
 	if err := w.pw.Close(); err != nil {
 		return err
 	}
 	return <-w.doneChan
 }
 
+// Abort fails the pipe so the resumable upload never finalizes; the existing
+// file revision (if any) is left untouched.
+func (w *gdriveWriter) Abort() error {
+	if w.done {
+		return nil
+	}
+	w.done = true
+	_ = w.pw.CloseWithError(errUploadAborted)
+	<-w.doneChan // wait for the upload goroutine to observe the error and exit
+	return nil
+}
+
 // NewWriter streams an object directly into Google Drive via an in-memory pipe
 func (g *GDriveProvider) NewWriter(ctx context.Context, objectName string) (io.WriteCloser, error) {
-	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName)
+	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName, true)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +232,12 @@ func (g *GDriveProvider) NewWriter(ctx context.Context, objectName string) (io.W
 
 	go func() {
 		// Deduplication check: update if already exists, else create new
-		existingID, _ := g.findFileID(ctx, parentID, fileName)
+		existingID, err := g.findFileID(ctx, parentID, fileName)
+		if err != nil {
+			_ = pr.CloseWithError(err)
+			doneChan <- err
+			return
+		}
 
 		var uploadErr error
 		if existingID != "" {
@@ -225,9 +265,12 @@ func (g *GDriveProvider) NewWriter(ctx context.Context, objectName string) (io.W
 
 // NewReader downloads an object stream from Google Drive
 func (g *GDriveProvider) NewReader(ctx context.Context, objectName string) (io.ReadCloser, error) {
-	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName)
+	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName, false)
 	if err != nil {
 		return nil, err
+	}
+	if parentID == "" {
+		return nil, fmt.Errorf("file '%s' not found on Google Drive", objectName)
 	}
 
 	fileID, err := g.findFileID(ctx, parentID, fileName)
@@ -255,7 +298,7 @@ func (g *GDriveProvider) findFolderID(ctx context.Context, parentID, name string
 	}
 	g.cacheMu.RUnlock()
 
-	q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType = 'application/vnd.google-apps.folder' and trashed = false", parentID, name)
+	q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType = 'application/vnd.google-apps.folder' and trashed = false", parentID, escapeGDriveQuery(name))
 	res, err := g.service.Files.List().Q(q).Fields("files(id)").Context(ctx).Do()
 	if err != nil {
 		return "", err
@@ -359,9 +402,12 @@ func (g *GDriveProvider) List(ctx context.Context, prefix string) ([]ObjectInfo,
 
 // Move renames an object and/or moves it to a new parent folder on Google Drive
 func (g *GDriveProvider) Move(ctx context.Context, oldName, newName string) error {
-	oldParentID, oldFileName, err := g.resolveTargetFolder(ctx, oldName)
+	oldParentID, oldFileName, err := g.resolveTargetFolder(ctx, oldName, false)
 	if err != nil {
 		return fmt.Errorf("failed to resolve source folder for '%s': %w", oldName, err)
+	}
+	if oldParentID == "" {
+		return fmt.Errorf("file '%s' not found on Google Drive", oldName)
 	}
 
 	fileID, err := g.findFileID(ctx, oldParentID, oldFileName)
@@ -372,7 +418,7 @@ func (g *GDriveProvider) Move(ctx context.Context, oldName, newName string) erro
 		return fmt.Errorf("file '%s' not found on Google Drive", oldName)
 	}
 
-	newParentID, newFileName, err := g.resolveTargetFolder(ctx, newName)
+	newParentID, newFileName, err := g.resolveTargetFolder(ctx, newName, true)
 	if err != nil {
 		return fmt.Errorf("failed to resolve destination folder for '%s': %w", newName, err)
 	}
@@ -385,6 +431,10 @@ func (g *GDriveProvider) Move(ctx context.Context, oldName, newName string) erro
 	_, err = updateCall.Context(ctx).Do()
 	if err != nil {
 		return fmt.Errorf("failed to move file from '%s' to '%s' on Google Drive: %w", oldName, newName, err)
+	}
+
+	if newParentID != oldParentID {
+		g.removeEmptyParents(ctx, oldParentID)
 	}
 	return nil
 }
@@ -436,9 +486,12 @@ func (g *GDriveProvider) walkFolder(ctx context.Context, parentID, currentRelPat
 
 // Delete deletes a file on Google Drive
 func (g *GDriveProvider) Delete(ctx context.Context, objectName string) error {
-	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName)
+	parentID, fileName, err := g.resolveTargetFolder(ctx, objectName, false)
 	if err != nil {
 		return err
+	}
+	if parentID == "" {
+		return nil // Folder does not exist, file already deleted
 	}
 
 	fileID, err := g.findFileID(ctx, parentID, fileName)
@@ -449,7 +502,50 @@ func (g *GDriveProvider) Delete(ctx context.Context, objectName string) error {
 		return nil // Already deleted
 	}
 
-	return g.service.Files.Delete(fileID).Context(ctx).Do()
+	if err := g.service.Files.Delete(fileID).Context(ctx).Do(); err != nil {
+		return err
+	}
+
+	g.removeEmptyParents(ctx, parentID)
+	return nil
+}
+
+// removeEmptyParents deletes empty ancestor folders up to rootFolderID
+func (g *GDriveProvider) removeEmptyParents(ctx context.Context, folderID string) {
+	currentID := folderID
+	for currentID != "" && currentID != g.rootFolderID {
+		// Check if currentID has any active children
+		q := fmt.Sprintf("'%s' in parents and trashed = false", currentID)
+		res, err := g.service.Files.List().Q(q).Fields("files(id)").PageSize(1).Context(ctx).Do()
+		if err != nil || len(res.Files) > 0 {
+			break // Folder is not empty or error
+		}
+
+		// Retrieve parent to continue ascending
+		meta, err := g.service.Files.Get(currentID).Fields("id, parents").Context(ctx).Do()
+		if err != nil {
+			break
+		}
+
+		// Delete empty folder
+		if err := g.service.Files.Delete(currentID).Context(ctx).Do(); err != nil {
+			break
+		}
+
+		// Invalidate cache
+		g.cacheMu.Lock()
+		for k, v := range g.folderCache {
+			if v == currentID {
+				delete(g.folderCache, k)
+			}
+		}
+		g.cacheMu.Unlock()
+
+		if len(meta.Parents) == 0 {
+			break
+		}
+		currentID = meta.Parents[0]
+	}
 }
 
 // Close closes provider resources

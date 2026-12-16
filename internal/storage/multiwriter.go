@@ -77,7 +77,9 @@ func (m *MultiDestinationWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Close flushes and closes all underlying destination writers.
+// Close flushes and commits all healthy destination writers. Destinations that
+// already failed mid-stream are aborted instead, so a partial payload is never
+// committed over a previous good object.
 // It returns an error only if all destinations failed to write or close.
 // Individual destination errors are preserved in m.Errors().
 func (m *MultiDestinationWriter) Close() error {
@@ -86,6 +88,13 @@ func (m *MultiDestinationWriter) Close() error {
 		wg.Add(1)
 		go func(target NamedWriter) {
 			defer wg.Done()
+			m.mu.Lock()
+			failed := m.errs[target.Name] != nil
+			m.mu.Unlock()
+			if failed {
+				_ = AbortWriter(target.Writer)
+				return
+			}
 			if err := target.Writer.Close(); err != nil {
 				m.mu.Lock()
 				if m.errs[target.Name] == nil {
@@ -110,6 +119,29 @@ func (m *MultiDestinationWriter) Close() error {
 	}
 
 	return nil
+}
+
+// Abort discards the in-flight payload on every destination without committing.
+// Previous objects at the same path are left untouched.
+func (m *MultiDestinationWriter) Abort() error {
+	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
+	for _, nw := range m.writers {
+		wg.Add(1)
+		go func(target NamedWriter) {
+			defer wg.Done()
+			if err := AbortWriter(target.Writer); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", target.Name, err)
+				}
+				errMu.Unlock()
+			}
+		}(nw)
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // Errors returns a map of destination names to their respective stream errors

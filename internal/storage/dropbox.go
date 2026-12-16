@@ -47,10 +47,13 @@ func (d *DropboxProvider) Close() error { return nil }
 // resolvePath normalizes objectName into a valid Dropbox absolute path starting with /
 func (d *DropboxProvider) resolvePath(objectName string) string {
 	cleanName := strings.Trim(objectName, "/")
+	// Sanitize to prevent path traversal
+	sanitized := path.Clean("/" + cleanName)
+	sanitized = strings.TrimPrefix(sanitized, "/")
 	if d.folderPath == "" {
-		return "/" + cleanName
+		return "/" + sanitized
 	}
-	return "/" + path.Join(d.folderPath, cleanName)
+	return "/" + path.Join(d.folderPath, sanitized)
 }
 
 // listFolderPath returns the path string used for list_folder (empty string for root)
@@ -180,6 +183,18 @@ func (w *dropboxWriter) flushChunk(chunk []byte) error {
 	}
 
 	w.offset += int64(len(chunk))
+	return nil
+}
+
+// Abort discards buffered bytes and never calls upload_session/finish, so the
+// existing file at targetPath is left untouched. Unfinished sessions expire on
+// Dropbox's side automatically.
+func (w *dropboxWriter) Abort() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	w.buf.Reset()
 	return nil
 }
 

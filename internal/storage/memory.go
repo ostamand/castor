@@ -39,6 +39,7 @@ type memWriter struct {
 	buf  bytes.Buffer
 	name string
 	mp   *MemoryProvider
+	done bool
 }
 
 func (w *memWriter) Write(p []byte) (int, error) {
@@ -46,12 +47,23 @@ func (w *memWriter) Write(p []byte) (int, error) {
 }
 
 func (w *memWriter) Close() error {
+	if w.done {
+		return nil
+	}
+	w.done = true
 	w.mp.mu.Lock()
 	defer w.mp.mu.Unlock()
 	data := make([]byte, w.buf.Len())
 	copy(data, w.buf.Bytes())
 	w.mp.objects[w.name] = data
 	w.mp.updated[w.name] = time.Now()
+	return nil
+}
+
+// Abort drops the buffered payload without committing it to the object map
+func (w *memWriter) Abort() error {
+	w.done = true
+	w.buf.Reset()
 	return nil
 }
 
