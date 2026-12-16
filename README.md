@@ -10,8 +10,8 @@ Back up all your projects, directories, and Git repositories in seconds directly
 Encrypted by default, lightning-fast, and completely daemon-free.
 
 <p align="center">
-  <a href="https://github.com/ostamand/castor"><img src="https://img.shields.io/badge/release-v0.1.0-FF6B00" alt="Release"></a>
-  <a href="https://github.com/ostamand/castor/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-00F2C3" alt="CI"></a>
+  <a href="https://github.com/ostamand/castor/releases"><img src="https://img.shields.io/github/v/release/ostamand/castor?color=FF6B00" alt="Release"></a>
+  <a href="https://github.com/ostamand/castor/actions/workflows/ci.yml"><img src="https://github.com/ostamand/castor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-FF8533" alt="License: MIT"></a>
   <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.23+-06B6D4" alt="Go Version"></a>
 </p>
@@ -139,7 +139,7 @@ Your code and metadata remain strictly yours:
 
 ### 🧘 4. You're in Control Always
 * **Zero Background Daemons:** No bloated desktop sync client running 24/7, eating 500 MB of RAM, thrashing CPU, indexing during a `git rebase`, or draining your laptop battery.
-* **Explicit & Predictable:** Backups run only when you invoke `castor push`—or on lightweight, native system timers (`castor schedule enable`) that run while you sleep and immediately exit.
+* **Explicit & Predictable:** Backups run only when you invoke `castor push`—or on lightweight native timers (`castor schedule enable` uses `systemd` user timers on Linux; macOS users can schedule `castor push --no-tui` via `cron` or `launchd`).
 
 ### 📦 5. 100% Git Fidelity & Clean Archives
 * **Never Lose Work Again:** Backs up full commit history, local branch heads, uncommitted WIP edits, untracked scratch files, and active stashes (`refs/stash`) bundled into `.castor/repo.bundle`.
@@ -161,17 +161,24 @@ Your code and metadata remain strictly yours:
 
 Command | What It Does
 :--- | :---
+`castor init` | Guided setup wizard for namespace, storage providers, and Age keys
 `castor push` | Packages, encrypts, and streams changed projects to your vaults (`-n` dry run, `-d` single destination, instant server-side move for migrations)
 `castor pull [target]` | Interactive fuzzy-search archive picker to restore any project
 `castor status` | Shows target drift, backup freshness, `[vault]` privacy status, and multi-destination sync health
 `castor diff [target]` | Sub-second diff of local git commit/dirty state vs remote archive (zero download)
 `castor cat <target> <file>` | Streams a single file from a remote encrypted archive directly to stdout or disk
+`castor inspect <target>` | Lists all files inside a remote encrypted archive in-memory without extracting
+`castor ls` | Lists remote archives, sizes, and timestamps across destinations
 `castor add <path>` | Register a target or scan repositories (`--no-obfuscate` to retain cleartext cloud paths)
+`castor remove <target>` | Unregister a target from config (optionally `--purge` remote archives)
 `castor config [edit]` | View configuration summary or open `config.toml` in `$EDITOR` with post-save safety validation
 `castor provider [list\|add\|rm\|disable\|enable\|test]` | Manage storage destinations (Local NAS, Google Drive, Dropbox, GCS)
+`castor schedule [enable\|disable\|status\|run\|logs\|history]` | Manage automated background backups (Linux systemd user timer) and audit history
 `castor verify [target]` | In-memory stream decryption & SHA-256 integrity verification
 `castor mv <target> <new-name>` | Renames a project and migrates remote cloud archives without re-uploading
 `castor prune` | Safely cleans orphaned cloud archives no longer tracked in your config
+`castor doctor` | Validates system tools, Age keys, config, and provider reachability
+`castor upgrade` | Self-updates Castor in-place with SHA-256 checksum verification
 
 ---
 
@@ -194,7 +201,9 @@ Need technical specifications or customization guides? Everything is documented 
 
 * 📖 **[CLI Operations Reference (`skills/castor-cli/SKILL.md`)](./skills/castor-cli/SKILL.md)** — Complete reference for every command, flag, and recovery procedure.
 * 🛠️ **[Customization Guide (`skills/castor-customizer/SKILL.md`)](./skills/castor-customizer/SKILL.md)** — How to add new storage backends and tune compression.
-* 🐧 **[Omarchy Linux Plugin](./internal/cli/status.go)** — System bar status indicators, idle triggers, and desktop notifications.
+* 🔐 **[Security Policy (`SECURITY.md`)](./SECURITY.md)** — Cryptographic model, threat model, and vulnerability reporting.
+* 📋 **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md)** — Release history and notable changes.
+* 🐧 **[Omarchy Linux Plugin](https://ostamand.com/castor/omarchy)** — System bar status indicators, idle triggers, and desktop notifications.
 
 ---
 

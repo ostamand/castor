@@ -23,6 +23,9 @@ endif
 ifneq ($(CASTOR_DROPBOX_APP_KEY),)
     LDFLAGS += -X $(AUTH_PKG).defaultDropboxAppKey=$(CASTOR_DROPBOX_APP_KEY)
 endif
+ifneq ($(CASTOR_DROPBOX_APP_SECRET),)
+    LDFLAGS += -X $(AUTH_PKG).defaultDropboxAppSecret=$(CASTOR_DROPBOX_APP_SECRET)
+endif
 
 SKILLS_SRC := $(CURDIR)/skills
 SKILLS_DEST := $(HOME)/.gemini/config/skills
@@ -40,13 +43,13 @@ test:
 	go test -v -race ./...
 
 dist: test
-	@mkdir -p dist
+	@rm -rf dist && mkdir -p dist
 	@echo "Compiling multi-platform release binaries..."
-	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/castor-linux-amd64 $(CMD_PATH)
-	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/castor-linux-arm64 $(CMD_PATH)
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/castor-darwin-arm64 $(CMD_PATH)
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/castor-darwin-amd64 $(CMD_PATH)
-	@cd dist && sha256sum castor-* > checksums.txt
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='$(LDFLAGS)' -o dist/castor-linux-amd64 $(CMD_PATH)
+	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='$(LDFLAGS)' -o dist/castor-linux-arm64 $(CMD_PATH)
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags='$(LDFLAGS)' -o dist/castor-darwin-arm64 $(CMD_PATH)
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags='$(LDFLAGS)' -o dist/castor-darwin-amd64 $(CMD_PATH)
+	@cd dist && (command -v sha256sum >/dev/null 2>&1 && sha256sum castor-* || shasum -a 256 castor-*) > checksums.txt
 	@echo "✔ Compiled release assets in dist/:"
 	@ls -lh dist/
 
