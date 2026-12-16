@@ -60,11 +60,18 @@ func runPrune(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no cloud destinations configured")
 	}
 
-	// Active targets set
+	// Active targets set (both canonical and obfuscated keys are valid)
 	validKeys := make(map[string]bool)
+	salt := ""
+	if len(cfg.Security.AgePublicKeys) > 0 {
+		salt = cfg.Security.AgePublicKeys[0]
+	}
 	for _, t := range cfg.Targets {
-		key := config.CanonicalCloudKey(cfg.Namespace, t.Name)
-		validKeys[key] = true
+		validKeys[config.CanonicalCloudKey(cfg.Namespace, t.Name)] = true
+		validKeys[config.TargetCloudKey(cfg, t)] = true
+		if salt != "" {
+			validKeys[config.ObfuscatedCloudKey(cfg.Namespace, t.Name, salt)] = true
+		}
 	}
 
 	// Connect to active providers
@@ -80,6 +87,7 @@ func runPrune(cmd *cobra.Command, args []string) error {
 	// Identify orphaned archives across destinations
 	type orphanObj struct {
 		canonicalKey string
+		displayKey   string
 		archivePath  string
 		metaPath     string
 		destName     string
@@ -102,14 +110,26 @@ func runPrune(cmd *cobra.Command, args []string) error {
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.zst.age")
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.zst")
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.xz.age")
+			cleanKey = strings.TrimSuffix(cleanKey, ".tar.xz")
 
 			if !validKeys[cleanKey] {
 				dirScope := path.Dir(cleanKey)
 				baseName := path.Base(cleanKey)
 				metaObj := path.Join(dirScope, baseName+".meta.json.age")
 
+				displayKey := cleanKey
+				if strings.Contains(cleanKey, "/vault/") || strings.HasPrefix(cleanKey, "vault/") {
+					for k, v := range state.Targets {
+						if v.CloudKey == cleanKey {
+							displayKey = fmt.Sprintf("%s (%s)", cleanKey, path.Base(k))
+							break
+						}
+					}
+				}
+
 				orphans = append(orphans, orphanObj{
 					canonicalKey: cleanKey,
+					displayKey:   displayKey,
 					archivePath:  obj.Name,
 					metaPath:     metaObj,
 					destName:     destName,
@@ -128,7 +148,7 @@ func runPrune(cmd *cobra.Command, args []string) error {
 	var rows [][]string
 	var totalReclaim int64
 	for _, o := range orphans {
-		rows = append(rows, []string{o.canonicalKey, o.destName, tui.FormatBytes(o.size)})
+		rows = append(rows, []string{o.displayKey, o.destName, tui.FormatBytes(o.size)})
 		totalReclaim += o.size
 	}
 	fmt.Println(tui.RenderTable([]string{"Orphan Key", "Destination", "Size"}, rows))
@@ -162,6 +182,11 @@ func runPrune(cmd *cobra.Command, args []string) error {
 		_ = prov.Delete(ctx, o.archivePath)
 		_ = prov.Delete(ctx, o.metaPath)
 		state.DeleteTarget(o.canonicalKey)
+		for k, v := range state.Targets {
+			if v.CloudKey == o.canonicalKey {
+				state.DeleteTarget(k)
+			}
+		}
 		deletedCount++
 	}
 

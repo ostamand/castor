@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -115,54 +116,61 @@ func runRemove(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Remove from config
-	cfg.Targets = append(cfg.Targets[:matchIdx], cfg.Targets[matchIdx+1:]...)
-	if err := config.SaveConfig(configPath, cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	// Clean state and optionally purge cloud archives
+	// Purge cloud archives BEFORE removing from config to avoid orphaning
 	statePath := config.StatePathForConfig(configPath)
 	state, stateErr := config.LoadState(statePath)
 
 	if removePurge {
 		ctx := context.Background()
 		deletedDests := 0
+		var purgeErrors []string
+
+		// The archive may live under the obfuscated vault key, the canonical key
+		// (pre-migration or --no-obfuscate), or whatever key state.json last
+		// recorded. Delete every candidate so nothing is left behind.
+		cloudKeys := purgeCloudKeys(cfg, target, canonicalKey, state, stateErr == nil)
 
 		for _, dest := range cfg.Destinations {
 			prov, initErr := storage.NewProviderFromConfig(ctx, dest)
 			if initErr != nil {
+				purgeErrors = append(purgeErrors, fmt.Sprintf("%s: %v", dest.Name, initErr))
 				continue
 			}
 			defer prov.Close()
 
-			// Delete archive file
-			archiveName := "archives/" + canonicalKey + "." + archiveExtension(target.Compression, cfg.Security.Encrypt)
-			_ = prov.Delete(ctx, archiveName)
-
-			// Delete metadata sidecar
-			metaName := "archives/" + config.MetadataFileName(
-				filepath.Base(canonicalKey), cfg.Security.Encrypt,
-			)
-			metaDir := filepath.Dir(canonicalKey)
-			if metaDir != "." {
-				metaName = "archives/" + filepath.ToSlash(filepath.Join(metaDir, config.MetadataFileName(
-					filepath.Base(canonicalKey), cfg.Security.Encrypt,
-				)))
+			for _, key := range cloudKeys {
+				archiveObj, metaObj := remoteObjectPaths(key, target.Compression, cfg.Security.Encrypt)
+				if err := prov.Delete(ctx, archiveObj); err != nil {
+					purgeErrors = append(purgeErrors, fmt.Sprintf("%s: %s: %v", dest.Name, archiveObj, err))
+				}
+				if err := prov.Delete(ctx, metaObj); err != nil {
+					purgeErrors = append(purgeErrors, fmt.Sprintf("%s: %s: %v", dest.Name, metaObj, err))
+				}
 			}
-			_ = prov.Delete(ctx, metaName)
 			deletedDests++
 		}
 
+		if len(purgeErrors) > 0 {
+			fmt.Printf("  ⚠ Warning: failed to purge from %d destination(s):\n", len(purgeErrors))
+			for _, e := range purgeErrors {
+				fmt.Printf("    • %s\n", e)
+			}
+		}
 		if deletedDests > 0 {
 			fmt.Printf("  Purged archives from %d destination(s)\n", deletedDests)
 		}
+
+		// Clean state entry
+		if stateErr == nil {
+			state.DeleteTarget(canonicalKey)
+			_ = config.SaveState(statePath, state)
+		}
 	}
 
-	// Always clean state entry for removed target
-	if stateErr == nil {
-		state.DeleteTarget(canonicalKey)
-		_ = config.SaveState(statePath, state)
+	// Remove from config AFTER purge completes
+	cfg.Targets = append(cfg.Targets[:matchIdx], cfg.Targets[matchIdx+1:]...)
+	if err := config.SaveConfig(configPath, cfg); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
 	}
 
 	fmt.Println()
@@ -176,6 +184,35 @@ func runRemove(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// purgeCloudKeys returns every remote key an archive for this target could live under
+func purgeCloudKeys(cfg *config.Config, target config.TargetConfig, canonicalKey string, state *config.SyncState, haveState bool) []string {
+	seen := make(map[string]bool)
+	var keys []string
+	add := func(k string) {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if haveState && state != nil {
+		if ts, ok := state.GetTarget(canonicalKey); ok {
+			add(ts.CloudKey)
+		}
+	}
+	add(config.TargetCloudKey(cfg, target))
+	add(canonicalKey)
+	return keys
+}
+
+// remoteObjectPaths returns the archive and metadata object names for a cloud key
+func remoteObjectPaths(cloudKey, compression string, encrypted bool) (archiveObj, metaObj string) {
+	dir := path.Dir(cloudKey)
+	base := path.Base(cloudKey)
+	archiveObj = path.Join(dir, config.ArchiveFileName(base, compression, encrypted))
+	metaObj = path.Join(dir, config.MetadataFileName(base, encrypted))
+	return archiveObj, metaObj
 }
 
 // archiveExtension returns the file extension portion for a given compression+encryption combo

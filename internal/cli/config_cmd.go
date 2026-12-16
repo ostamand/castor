@@ -49,6 +49,14 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("%-15s%s\n", tui.StyleDim.Render("Encryption:"), encryptionStr)
 
+	obfStr := "enabled (vault)"
+	if !cfg.Security.Encrypt {
+		obfStr = "disabled (unencrypted)"
+	} else if cfg.Security.Obfuscate != nil && !*cfg.Security.Obfuscate {
+		obfStr = "disabled"
+	}
+	fmt.Printf("%-15s%s\n", tui.StyleDim.Render("Obfuscation:"), obfStr)
+
 	fmt.Printf("%-15s%s level %d\n", tui.StyleDim.Render("Compression:"), "zstd", cfg.Performance.CompressionLevel)
 	fmt.Printf("%-15s%d\n", tui.StyleDim.Render("Workers:"), cfg.Performance.MaxWorkers)
 
@@ -81,7 +89,11 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Targets (%d):\n", len(cfg.Targets))
 	for _, target := range cfg.Targets {
-		fmt.Printf("  %-20s %-7s %s\n", target.Name, target.Type, sysinfo.ExpandHome(target.Path))
+		nameDisplay := target.Name
+		if cfg.IsTargetObfuscated(target) {
+			nameDisplay += " " + lipgloss.NewStyle().Foreground(tui.ColorMuted).Render("[vault]")
+		}
+		fmt.Printf("  %-28s %-7s %s\n", nameDisplay, target.Type, sysinfo.ExpandHome(target.Path))
 	}
 
 	return nil
@@ -173,6 +185,17 @@ func compareConfig(oldCfg, newCfg *config.Config) {
 	if oldCfg.Security.Encrypt && newCfg.Security.Encrypt {
 		if !stringSlicesEqual(oldCfg.Security.AgePublicKeys, newCfg.Security.AgePublicKeys) {
 			fmt.Println(warningStyle.Render("⚠️  Age public key changed. You won't be able to decrypt archives encrypted with the previous key."))
+		}
+	}
+
+	// Obfuscation changes
+	oldObf := oldCfg.Security.Encrypt && (oldCfg.Security.Obfuscate == nil || *oldCfg.Security.Obfuscate)
+	newObf := newCfg.Security.Encrypt && (newCfg.Security.Obfuscate == nil || *newCfg.Security.Obfuscate)
+	if oldObf != newObf {
+		if newObf {
+			fmt.Println(successStyle.Render("✔ Cloud vault obfuscation enabled: targets will be masked in cloud storage on next push."))
+		} else {
+			fmt.Println(warningStyle.Render("⚠️  Cloud vault obfuscation disabled: target names will be visible in cloud storage paths on next push."))
 		}
 	}
 

@@ -17,6 +17,7 @@ type DiscoveredTarget struct {
 	Selected       bool
 	Conflict       bool
 	ConflictDetail string
+	Obfuscate      *bool
 }
 
 type checklistModel struct {

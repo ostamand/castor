@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -120,16 +119,19 @@ func runVerify(cmd *cobra.Command, args []string) error {
 	for _, rawTarget := range targetsToVerify {
 		targetKey := config.ResolveCanonicalKey(rawTarget, targetNamespace, cfg.Targets)
 
-		dirScope := path.Dir(targetKey)
-		baseName := path.Base(targetKey)
-		archiveObj := path.Join(dirScope, baseName+".tar.zst.age")
-		metaObj := path.Join(dirScope, baseName+".meta.json.age")
+		archiveObj, metaObj, err := engine.LocateRemoteArchive(ctx, prov, targetKey, secretKey)
+		if err != nil {
+			fmt.Printf("✖ %s: not found in cloud (%v)\n", targetKey, err)
+			continue
+		}
 
 		// 1. Read sidecar metadata
 		var meta *engine.ArchiveMetadata
-		if metaR, err := prov.NewReader(ctx, metaObj); err == nil {
-			meta, _ = engine.ReadMetadata(metaR, secretKey, strings.HasSuffix(metaObj, ".age"))
-			_ = metaR.Close()
+		if metaObj != "" {
+			if metaR, err := prov.NewReader(ctx, metaObj); err == nil {
+				meta, _ = engine.ReadMetadata(metaR, secretKey, strings.HasSuffix(metaObj, ".age"))
+				_ = metaR.Close()
+			}
 		}
 
 		// 2. Stream and verify archive

@@ -344,4 +344,50 @@ func TestAddPrefixWithoutTrailingSlash(t *testing.T) {
 	}
 }
 
+func TestAddNoObfuscate(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath = filepath.Join(tmp, "config.toml")
+	defer func() {
+		cfgPath = ""
+		addNoObfuscate = false
+		addPrefix = ""
+	}()
+
+	initCfg := config.DefaultConfig()
+	initCfg.Namespace = "test-box"
+	initCfg.Security.Encrypt = true
+	initCfg.Security.AgePublicKeys = []string{"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"}
+	if err := config.SaveConfig(cfgPath, initCfg); err != nil {
+		t.Fatalf("failed saving test config: %v", err)
+	}
+
+	repo := filepath.Join(tmp, "plain-app")
+	_ = os.MkdirAll(filepath.Join(repo, ".git"), 0755)
+
+	addNoObfuscate = true
+	addScan = false
+	addRecursive = false
+
+	if err := runAdd(nil, []string{repo}); err != nil {
+		t.Fatalf("runAdd failed: %v", err)
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("failed reloading config: %v", err)
+	}
+
+	if len(cfg.Targets) != 1 {
+		t.Fatalf("expected 1 target, got %d", len(cfg.Targets))
+	}
+
+	if cfg.Targets[0].Obfuscate == nil || *cfg.Targets[0].Obfuscate != false {
+		t.Errorf("expected target Obfuscate to be false, got %v", cfg.Targets[0].Obfuscate)
+	}
+	if cfg.IsTargetObfuscated(cfg.Targets[0]) != false {
+		t.Errorf("expected IsTargetObfuscated to return false")
+	}
+}
+
+
 

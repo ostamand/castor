@@ -22,9 +22,10 @@ var (
 	addMaxDepth  int
 	addPrefix    string
 	addType      string
-	addName      string
-	addYes       bool
-	addDryRun    bool
+	addName        string
+	addYes         bool
+	addDryRun      bool
+	addNoObfuscate bool
 )
 
 var addCmd = &cobra.Command{
@@ -38,6 +39,7 @@ If the folder contains a .git repository, Castor automatically configures it wit
 To discover and register multiple child projects within a parent directory, use -r or --scan.`,
 	Example: `  castor add ~/Work/git/myproject
   castor add ~/Work/git/myproject --name work/myproject
+  castor add ~/Work/git/myproject --no-obfuscate
   castor add ~/Work --scan
   castor add ~/Work -r --git-only`,
 	Args: cobra.ExactArgs(1),
@@ -54,6 +56,7 @@ func init() {
 	addCmd.Flags().StringVar(&addType, "type", "generic", "Target type for non-Git directories (generic, documents, media)")
 	addCmd.Flags().BoolVarP(&addYes, "yes", "y", false, "Non-interactive mode: add targets without confirmation prompt")
 	addCmd.Flags().BoolVarP(&addDryRun, "dry-run", "n", false, "Preview targets without modifying config.toml")
+	addCmd.Flags().BoolVar(&addNoObfuscate, "no-obfuscate", false, "Disable target name obfuscation in cloud storage for this target")
 }
 
 func runAdd(cmd *cobra.Command, args []string) error {
@@ -130,11 +133,17 @@ func runAdd(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 
+		var obf *bool
+		if addNoObfuscate {
+			noObf := false
+			obf = &noObf
+		}
 		target := tui.DiscoveredTarget{
 			Name:           targetName,
 			Path:           savedPath,
 			Type:           targetType,
 			EstimatedBytes: estBytes,
+			Obfuscate:      obf,
 		}
 
 		if err := AppendTargetsToConfig(configPath, []tui.DiscoveredTarget{target}); err != nil {
@@ -216,6 +225,10 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		}
 		for _, c := range selected {
 			if c.Selected && !c.Conflict {
+				if addNoObfuscate {
+					noObf := false
+					c.Obfuscate = &noObf
+				}
 				confirmedTargets = append(confirmedTargets, c)
 			}
 		}
@@ -420,6 +433,7 @@ func AppendTargetsToConfig(configPath string, newTargets []tui.DiscoveredTarget)
 			Type:            t.Type,
 			Compression:     "zstd",
 			CreateGitBundle: createBundle,
+			Obfuscate:       t.Obfuscate,
 		})
 	}
 

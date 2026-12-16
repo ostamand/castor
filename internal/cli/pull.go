@@ -103,6 +103,11 @@ func runPull(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to list remote archives: %w", err)
 		}
 
+		salt := ""
+		if len(cfg.Security.AgePublicKeys) > 0 {
+			salt = cfg.Security.AgePublicKeys[0]
+		}
+
 		var items []tui.ArchiveItem
 		for _, obj := range objects {
 			if strings.HasSuffix(obj.Name, ".meta.json") || strings.HasSuffix(obj.Name, ".meta.json.age") {
@@ -112,9 +117,22 @@ func runPull(cmd *cobra.Command, args []string) error {
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.zst.age")
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.zst")
 			cleanKey = strings.TrimSuffix(cleanKey, ".tar.xz.age")
+			cleanKey = strings.TrimSuffix(cleanKey, ".tar.xz")
+
+			displayName := cleanKey
+			// If key is in vault/, try to map to human-readable target name from config
+			if strings.Contains(cleanKey, "/vault/") || strings.HasPrefix(cleanKey, "vault/") {
+				for _, t := range cfg.Targets {
+					obfKey := config.ObfuscatedCloudKey(targetNamespace, t.Name, salt)
+					if cleanKey == obfKey {
+						displayName = config.CanonicalCloudKey(targetNamespace, t.Name) + " [vault]"
+						break
+					}
+				}
+			}
 
 			items = append(items, tui.ArchiveItem{
-				CanonicalKey: cleanKey,
+				CanonicalKey: displayName,
 				ArchiveName:  path.Base(obj.Name),
 				Namespace:    targetNamespace,
 				Size:         obj.Size,
@@ -133,31 +151,45 @@ func runPull(cmd *cobra.Command, args []string) error {
 			fmt.Println("Restore cancelled.")
 			return nil
 		}
-		selectedTarget = chosen.CanonicalKey
+		selectedTarget = strings.TrimSuffix(chosen.CanonicalKey, " [vault]")
 	}
 
 	// Canonical key resolution
-	canonicalKey := config.ResolveCanonicalKey(selectedTarget, targetNamespace, cfg.Targets)
+	cleanSelected := strings.TrimSuffix(config.CleanArchiveKey(strings.TrimSpace(selectedTarget)), " [vault]")
+	canonicalKey := config.ResolveCanonicalKey(cleanSelected, targetNamespace, cfg.Targets)
+
+	// Check if matching target exists in config to determine restore directory
+	var matchedTarget *config.TargetConfig
+	salt := ""
+	if len(cfg.Security.AgePublicKeys) > 0 {
+		salt = cfg.Security.AgePublicKeys[0]
+	}
+	for _, t := range cfg.Targets {
+		tCanon := config.CanonicalCloudKey(targetNamespace, t.Name)
+		tObf := config.ObfuscatedCloudKey(targetNamespace, t.Name, salt)
+		if t.Name == cleanSelected || filepath.Base(t.Name) == cleanSelected || tCanon == cleanSelected || tObf == cleanSelected || tCanon == canonicalKey {
+			matchedTarget = &t
+			canonicalKey = tCanon
+			break
+		}
+	}
 
 	// Determine restore destination directory
 	destPath := pullToDir
 	if destPath != "" {
 		// --to specifies a parent directory; append the target basename
 		destPath = sysinfo.ExpandHome(destPath)
-		destPath = filepath.Join(destPath, path.Base(canonicalKey))
+		baseFolder := path.Base(canonicalKey)
+		if matchedTarget != nil {
+			baseFolder = path.Base(matchedTarget.Name)
+		}
+		destPath = filepath.Join(destPath, baseFolder)
+	} else if matchedTarget != nil {
+		destPath = sysinfo.ExpandHome(matchedTarget.Path)
 	} else {
-		// Check if target is in local config
-		for _, t := range cfg.Targets {
-			tKey := config.CanonicalCloudKey(targetNamespace, t.Name)
-			if tKey == canonicalKey || path.Base(tKey) == path.Base(canonicalKey) {
-				destPath = sysinfo.ExpandHome(t.Path)
-				break
-			}
-		}
-		if destPath == "" {
-			// Restore relative to current directory
-			destPath = filepath.Join(".", path.Base(canonicalKey))
-		}
+		// Restore relative to current directory
+		baseFolder := path.Base(canonicalKey)
+		destPath = filepath.Join(".", baseFolder)
 	}
 	destPath, _ = filepath.Abs(destPath)
 

@@ -47,6 +47,25 @@ func init() {
 	pushCmd.Flags().StringVarP(&pushDest, "dest", "d", "", "Stream only to specified destination name")
 }
 
+type targetJob struct {
+	target               config.TargetConfig
+	canonicalKey         string
+	cloudKey             string
+	oldCloudKey          string
+	needsMigration       bool
+	contentChanged       bool
+	keyMigrated          bool
+	name                 string
+	changed              bool
+	changeReason         string
+	destinationsToStream []string
+	fingerprint          string
+	totalBytes           int64
+	packageBytes         int64
+	excludeBytes         int64
+	destinations         string
+}
+
 func runPush(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	runStarted := time.Now().UTC()
@@ -122,25 +141,12 @@ func runPush(cmd *cobra.Command, args []string) error {
 	}
 
 	// Fingerprint and identify changes
-	type targetJob struct {
-		target               config.TargetConfig
-		canonicalKey         string
-		name                 string
-		changed              bool
-		changeReason         string
-		destinationsToStream []string
-		fingerprint          string
-		totalBytes           int64
-		packageBytes         int64
-		excludeBytes         int64
-		destinations         string
-	}
-
 	var jobs []targetJob
 	var changedTargetNames []string
 
 	for _, t := range targetsToProcess {
 		key := config.CanonicalCloudKey(cfg.Namespace, t.Name)
+		cloudKey := config.TargetCloudKey(cfg, t)
 		name := t.Name
 		if name == "" {
 			name = path.Base(key)
@@ -174,7 +180,13 @@ func runPush(cmd *cobra.Command, args []string) error {
 			activeDestNames = filtered
 		}
 		existingState, exists := state.GetTarget(key)
+		recordedCloudKey := existingState.CloudKey
+		if recordedCloudKey == "" && exists {
+			recordedCloudKey = key // legacy archives were stored under canonical key
+		}
+		keyMigrated := exists && recordedCloudKey != cloudKey
 		contentChanged := pushForce || !exists || existingState.Fingerprint != currentFingerprint
+		needsMigration := !contentChanged && keyMigrated
 
 		var streamDestNames []string
 		var changeReason string
@@ -188,6 +200,9 @@ func runPush(cmd *cobra.Command, args []string) error {
 			} else {
 				changeReason = "Content modified"
 			}
+		} else if needsMigration {
+			streamDestNames = activeDestNames
+			changeReason = "Migrate to vault"
 		} else {
 			// Content unchanged: check if any active destination is not yet synced
 			for _, dName := range activeDestNames {
@@ -208,6 +223,11 @@ func runPush(cmd *cobra.Command, args []string) error {
 		jobs = append(jobs, targetJob{
 			target:               t,
 			canonicalKey:         key,
+			cloudKey:             cloudKey,
+			oldCloudKey:          recordedCloudKey,
+			needsMigration:       needsMigration,
+			contentChanged:       contentChanged,
+			keyMigrated:          keyMigrated,
 			name:                 name,
 			changed:              changed,
 			changeReason:         changeReason,
@@ -230,11 +250,15 @@ func runPush(cmd *cobra.Command, args []string) error {
 		var rows [][]string
 		var toStreamCount int
 		var toStreamPackageBytes int64
+		var toMigrateCount int
 		var unchangedCount int
 
 		for _, j := range jobs {
 			action := lipgloss.NewStyle().Foreground(tui.ColorMuted).Render("Unchanged (skip)")
-			if j.changed {
+			if j.needsMigration {
+				action = lipgloss.NewStyle().Foreground(tui.ColorAccent).Bold(true).Render("Migrate to vault (instant move)")
+				toMigrateCount++
+			} else if j.changed {
 				targetDestDesc := strings.Join(j.destinationsToStream, ", ")
 				if len(j.destinationsToStream) == len(cfg.Destinations) && len(cfg.Destinations) > 1 {
 					targetDestDesc = "all destinations"
@@ -251,13 +275,18 @@ func runPush(cmd *cobra.Command, args []string) error {
 				tui.FormatBytes(j.totalBytes),
 				tui.FormatBytes(j.packageBytes),
 				j.destinations,
-				j.canonicalKey,
+				j.cloudKey,
 				action,
 			})
 		}
 		fmt.Println(tui.RenderTable([]string{"Target", "Type", "On Disk", "To Archive", "Destination", "Cloud Key", "Planned Action"}, rows))
-		fmt.Printf("\nPlan Summary: %d to stream (%s payload), %d unchanged\n",
-			toStreamCount, tui.FormatBytes(toStreamPackageBytes), unchangedCount)
+		if toMigrateCount > 0 {
+			fmt.Printf("\nPlan Summary: %d to stream (%s payload), %d to migrate (instant move), %d unchanged\n",
+				toStreamCount, tui.FormatBytes(toStreamPackageBytes), toMigrateCount, unchangedCount)
+		} else {
+			fmt.Printf("\nPlan Summary: %d to stream (%s payload), %d unchanged\n",
+				toStreamCount, tui.FormatBytes(toStreamPackageBytes), unchangedCount)
+		}
 		tui.MaybePrintTip(cfg.AreTipsEnabled())
 		return nil
 	}
@@ -316,6 +345,17 @@ func runPush(cmd *cobra.Command, args []string) error {
 			for job := range jobsChan {
 				jobTarget := job.target
 				jobTarget.Destinations = job.destinationsToStream
+
+				if job.needsMigration {
+					res, err := migrateTargetAcrossDestinations(ctx, job, cfg, providers)
+					if err == nil {
+						dashboard.Update(job.name, res.CipherBytes, true, nil)
+						resultsChan <- res
+						continue
+					}
+					// If mover failed (e.g. source file missing on remote), fallback to full StreamArchive
+				}
+
 				res, err := engine.StreamArchive(ctx, jobTarget, cfg, providers, func(name string, bytes int64, done bool) {
 					dashboard.Update(name, bytes, done, nil)
 				})
@@ -328,6 +368,15 @@ func runPush(cmd *cobra.Command, args []string) error {
 						StreamedDests: job.destinationsToStream,
 					}
 				} else {
+					if job.oldCloudKey != "" && job.oldCloudKey != job.cloudKey {
+						var succeeded []string
+						for _, dName := range res.StreamedDests {
+							if res.DestErrors[dName] == nil {
+								succeeded = append(succeeded, dName)
+							}
+						}
+						cleanOldRemoteArtifacts(ctx, job, cfg, providers, succeeded)
+					}
 					dashboard.Update(job.name, res.CipherBytes, true, nil)
 					resultsChan <- res
 				}
@@ -348,10 +397,20 @@ func runPush(cmd *cobra.Command, args []string) error {
 
 	// Process results & update state
 	var totalTransferred int64
+	var migratedCount int
 	var fatalErrors []string
 	var partialWarnings []string
 
+	jobsByKey := make(map[string]targetJob, len(jobs))
+	for _, j := range jobs {
+		jobsByKey[j.canonicalKey] = j
+	}
+
 	for res := range resultsChan {
+		if res.Migrated {
+			migratedCount++
+		}
+
 		// Check how many destinations succeeded for this target
 		var succeededCount int
 		for _, dName := range res.StreamedDests {
@@ -390,12 +449,36 @@ func runPush(cmd *cobra.Command, args []string) error {
 			}
 		}
 
+		// The fingerprint and cloud key recorded below describe what was just
+		// streamed. Any destination that was NOT part of this run (e.g. a
+		// `push -d <one>` or a target-level destination filter) still holds the
+		// previous content/key, so mark it stale to force a re-sync next time.
+		job := jobsByKey[res.CanonicalKey]
+		if job.contentChanged || job.keyMigrated {
+			streamed := make(map[string]bool, len(res.StreamedDests))
+			for _, dName := range res.StreamedDests {
+				streamed[dName] = true
+			}
+			for dName, ds := range destStates {
+				if !streamed[dName] && ds.Synced {
+					ds.Synced = false
+					destStates[dName] = ds
+				}
+			}
+		}
+
 		for _, dName := range res.StreamedDests {
 			if res.DestErrors[dName] == nil {
+				cipherBytes := res.CipherBytes
+				archiveSHA := res.ArchiveSHA256
+				if res.Migrated && exists && destStates[dName].CipherBytes > 0 {
+					cipherBytes = destStates[dName].CipherBytes
+					archiveSHA = destStates[dName].ArchiveSHA256
+				}
 				destStates[dName] = config.DestinationState{
 					Synced:        true,
-					CipherBytes:   res.CipherBytes,
-					ArchiveSHA256: res.ArchiveSHA256,
+					CipherBytes:   cipherBytes,
+					ArchiveSHA256: archiveSHA,
 				}
 			} else {
 				destStates[dName] = config.DestinationState{
@@ -408,6 +491,7 @@ func runPush(cmd *cobra.Command, args []string) error {
 			Fingerprint:  res.Fingerprint,
 			LastPush:     time.Now().UTC(),
 			Destinations: destStates,
+			CloudKey:     res.CloudKey,
 		})
 	}
 
@@ -483,12 +567,31 @@ func runPush(cmd *cobra.Command, args []string) error {
 	}
 
 	// 3. 100% Clean Success
-	fmt.Printf("%s Synced %d changed target(s) (%s total ciphertext) in %s\n",
-		lipgloss.NewStyle().Foreground(tui.ColorSuccess).Bold(true).Render("✔ Done!"),
-		len(changedTargetNames),
-		tui.FormatBytes(totalTransferred),
-		time.Now().Format("15:04:05"),
-	)
+	if migratedCount > 0 {
+		streamedCount := len(changedTargetNames) - migratedCount
+		if streamedCount > 0 {
+			fmt.Printf("%s Streamed %d target(s) (%s total ciphertext), migrated %d target(s) to vault in %s\n",
+				lipgloss.NewStyle().Foreground(tui.ColorSuccess).Bold(true).Render("✔ Done!"),
+				streamedCount,
+				tui.FormatBytes(totalTransferred),
+				migratedCount,
+				time.Now().Format("15:04:05"),
+			)
+		} else {
+			fmt.Printf("%s Migrated %d target(s) to vault in %s\n",
+				lipgloss.NewStyle().Foreground(tui.ColorSuccess).Bold(true).Render("✔ Done!"),
+				migratedCount,
+				time.Now().Format("15:04:05"),
+			)
+		}
+	} else {
+		fmt.Printf("%s Synced %d changed target(s) (%s total ciphertext) in %s\n",
+			lipgloss.NewStyle().Foreground(tui.ColorSuccess).Bold(true).Render("✔ Done!"),
+			len(changedTargetNames),
+			tui.FormatBytes(totalTransferred),
+			time.Now().Format("15:04:05"),
+		)
+	}
 
 	tui.MaybePrintTip(cfg.AreTipsEnabled())
 
@@ -536,4 +639,112 @@ func targetActiveDestinationNames(target config.TargetConfig, cfg *config.Config
 		names = append(names, d.Name)
 	}
 	return names
+}
+
+// cleanOldRemoteArtifacts removes the pre-migration archive and sidecar, but only
+// on destinations that successfully received the new archive: a destination that
+// failed this push must keep its old copy.
+func cleanOldRemoteArtifacts(
+	ctx context.Context,
+	job targetJob,
+	cfg *config.Config,
+	providers map[string]storage.Provider,
+	succeededDests []string,
+) {
+	compression := job.target.Compression
+	if compression == "" {
+		compression = "zstd"
+	}
+	oldArchiveFile := config.ArchiveFileName(path.Base(job.oldCloudKey), compression, cfg.Security.Encrypt)
+	oldMetaFile := config.MetadataFileName(path.Base(job.oldCloudKey), cfg.Security.Encrypt)
+	oldArchiveRemote := path.Join(path.Dir(job.oldCloudKey), oldArchiveFile)
+	oldMetaRemote := path.Join(path.Dir(job.oldCloudKey), oldMetaFile)
+
+	for _, dName := range succeededDests {
+		if prov, ok := providers[dName]; ok {
+			_ = prov.Delete(ctx, oldArchiveRemote)
+			_ = prov.Delete(ctx, oldMetaRemote)
+		}
+	}
+}
+
+func migrateTargetAcrossDestinations(
+	ctx context.Context,
+	job targetJob,
+	cfg *config.Config,
+	providers map[string]storage.Provider,
+) (*engine.ArchiveResult, error) {
+	compression := job.target.Compression
+	if compression == "" {
+		compression = "zstd"
+	}
+	oldArchiveFile := config.ArchiveFileName(path.Base(job.oldCloudKey), compression, cfg.Security.Encrypt)
+	oldMetaFile := config.MetadataFileName(path.Base(job.oldCloudKey), cfg.Security.Encrypt)
+	oldArchiveRemote := path.Join(path.Dir(job.oldCloudKey), oldArchiveFile)
+	oldMetaRemote := path.Join(path.Dir(job.oldCloudKey), oldMetaFile)
+
+	newArchiveFile := config.ArchiveFileName(path.Base(job.cloudKey), compression, cfg.Security.Encrypt)
+	newMetaFile := config.MetadataFileName(path.Base(job.cloudKey), cfg.Security.Encrypt)
+	newArchiveRemote := path.Join(path.Dir(job.cloudKey), newArchiveFile)
+	newMetaRemote := path.Join(path.Dir(job.cloudKey), newMetaFile)
+
+	destErrors := make(map[string]error)
+	var succeededDests []string
+
+	for _, dName := range job.destinationsToStream {
+		prov, ok := providers[dName]
+		if !ok {
+			destErrors[dName] = fmt.Errorf("provider '%s' not found", dName)
+			continue
+		}
+		mover, isMover := prov.(storage.Mover)
+		if !isMover {
+			destErrors[dName] = fmt.Errorf("provider '%s' does not support server-side move", dName)
+			continue
+		}
+
+		// Move archive
+		err := mover.Move(ctx, oldArchiveRemote, newArchiveRemote)
+		if err != nil {
+			// Check if already at new location
+			if r, err2 := prov.NewReader(ctx, newArchiveRemote); err2 == nil {
+				_ = r.Close()
+				err = nil
+			}
+		}
+		if err != nil {
+			destErrors[dName] = err
+			continue
+		}
+
+		// Move metadata sidecar
+		errMeta := mover.Move(ctx, oldMetaRemote, newMetaRemote)
+		if errMeta != nil {
+			// Check if metadata already exists at destination
+			if r, err2 := prov.NewReader(ctx, newMetaRemote); err2 == nil {
+				_ = r.Close()
+			} else {
+				destErrors[dName] = fmt.Errorf("archive moved but metadata sidecar migration failed: %w", errMeta)
+				continue
+			}
+		}
+		succeededDests = append(succeededDests, dName)
+	}
+
+	if len(succeededDests) == 0 {
+		return nil, fmt.Errorf("migration failed on all destinations")
+	}
+
+	return &engine.ArchiveResult{
+		TargetName:    job.name,
+		CanonicalKey:  job.canonicalKey,
+		CloudKey:      job.cloudKey,
+		OriginPath:    sysinfo.ExpandHome(job.target.Path),
+		Fingerprint:   job.fingerprint,
+		Skipped:       false,
+		Migrated:      true,
+		CipherBytes:   0,
+		StreamedDests: job.destinationsToStream,
+		DestErrors:    destErrors,
+	}, nil
 }

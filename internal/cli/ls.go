@@ -94,6 +94,11 @@ func runLs(cmd *cobra.Command, args []string) error {
 	var rows [][]string
 	var items []tui.ArchiveItem
 
+	salt := ""
+	if len(cfg.Security.AgePublicKeys) > 0 {
+		salt = cfg.Security.AgePublicKeys[0]
+	}
+
 	for _, obj := range objects {
 		if strings.HasSuffix(obj.Name, ".meta.json") || strings.HasSuffix(obj.Name, ".meta.json.age") {
 			continue // Hide raw sidecars from primary listing
@@ -103,7 +108,11 @@ func runLs(cmd *cobra.Command, args []string) error {
 		targetName := path.Base(cleanKey)
 		for _, t := range cfg.Targets {
 			tKey := config.CanonicalCloudKey(cfg.Namespace, t.Name)
-			if tKey == cleanKey || (t.Name != "" && t.Name == targetName) {
+			obfKey := config.TargetCloudKey(cfg, t)
+			if obfKey == "" && salt != "" {
+				obfKey = config.ObfuscatedCloudKey(cfg.Namespace, t.Name, salt)
+			}
+			if tKey == cleanKey || obfKey == cleanKey || (t.Name != "" && (t.Name == targetName || path.Base(t.Name) == targetName)) {
 				if t.Name != "" {
 					targetName = t.Name
 				}

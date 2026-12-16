@@ -69,18 +69,33 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 	for _, t := range cfg.Targets {
 		key := config.CanonicalCloudKey(cfg.Namespace, t.Name)
+		isObf := cfg.IsTargetObfuscated(t)
+		currentCloudKey := config.TargetCloudKey(cfg, t)
 		name := t.Name
 		if name == "" {
 			name = path.Base(key)
 		}
 
+		nameDisplay := name
+		if isObf {
+			nameDisplay = name + " " + lipgloss.NewStyle().Foreground(tui.ColorMuted).Render("[vault]")
+		}
+
 		targetState, exists := state.GetTarget(key)
 		var cipherBytes int64
 		if exists {
-			for _, dState := range targetState.Destinations {
-				if dState.CipherBytes > 0 {
+			for _, d := range cfg.ActiveDestinations() {
+				if dState, ok := targetState.Destinations[d.Name]; ok && dState.CipherBytes > 0 {
 					cipherBytes = dState.CipherBytes
 					break
+				}
+			}
+			if cipherBytes == 0 {
+				for _, dState := range targetState.Destinations {
+					if dState.CipherBytes > 0 {
+						cipherBytes = dState.CipherBytes
+						break
+					}
 				}
 			}
 		}
@@ -93,7 +108,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 		absPath := sysinfo.ExpandHome(t.Path)
 		if _, err := os.Stat(absPath); os.IsNotExist(err) {
-			rows = append(rows, []string{name, t.Type, sizeStr, "Missing on disk", tui.BadgeStatus("WARNING")})
+			rows = append(rows, []string{nameDisplay, t.Type, sizeStr, "Missing on disk", tui.BadgeStatus("WARNING")})
 			jsonTargets = append(jsonTargets, TargetStatusItem{
 				Name:         name,
 				Type:         t.Type,
@@ -102,6 +117,8 @@ func runStatus(cmd *cobra.Command, args []string) error {
 				ArchiveBytes: cipherBytes,
 				ArchiveSize:  sizeStr,
 				LastPush:     "Never",
+				Obfuscated:   isObf,
+				CloudKey:     currentCloudKey,
 			})
 			continue
 		}
@@ -119,7 +136,11 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 		if exists {
 			lastPushStr = targetState.LastPush.Format("2006-01-02 15:04")
-			if targetState.Fingerprint == currentFingerprint {
+			if targetState.CloudKey != "" && targetState.CloudKey != currentCloudKey {
+				statusBadge = tui.BadgeStatus("DRIFT")
+				rawStatus = "DRIFT"
+				driftCount++
+			} else if targetState.Fingerprint == currentFingerprint {
 				activeDests := targetActiveDestinationNames(t, cfg)
 				var missingDests []string
 				for _, d := range activeDests {
@@ -148,7 +169,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		}
 
 		if !statusDriftOnly || rawStatus != "SYNCED" {
-			rows = append(rows, []string{name, t.Type, sizeStr, lastPushStr, statusBadge})
+			rows = append(rows, []string{nameDisplay, t.Type, sizeStr, lastPushStr, statusBadge})
 		}
 		jsonTargets = append(jsonTargets, TargetStatusItem{
 			Name:         name,
@@ -158,6 +179,8 @@ func runStatus(cmd *cobra.Command, args []string) error {
 			ArchiveBytes: cipherBytes,
 			ArchiveSize:  sizeStr,
 			LastPush:     lastPushStr,
+			Obfuscated:   isObf,
+			CloudKey:     currentCloudKey,
 		})
 	}
 
@@ -236,10 +259,18 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	headerCard := fmt.Sprintf("Namespace:     %s\nDestinations:  %s\nStorage Used:  %s\nScheduled Run: %s\nLast Run:      %s",
+	obfStatus := lipgloss.NewStyle().Foreground(tui.ColorSuccess).Render("enabled (vault)")
+	if !cfg.Security.Encrypt {
+		obfStatus = lipgloss.NewStyle().Foreground(tui.ColorMuted).Render("disabled (unencrypted)")
+	} else if cfg.Security.Obfuscate != nil && !*cfg.Security.Obfuscate {
+		obfStatus = lipgloss.NewStyle().Foreground(tui.ColorWarning).Render("disabled")
+	}
+
+	headerCard := fmt.Sprintf("Namespace:     %s\nDestinations:  %s\nStorage Used:  %s\nObfuscation:   %s\nScheduled Run: %s\nLast Run:      %s",
 		lipgloss.NewStyle().Bold(true).Foreground(tui.ColorAccent).Render(cfg.Namespace),
 		destinationsText,
 		storageText,
+		obfStatus,
 		timerStatusText,
 		lastRunText,
 	)
@@ -278,6 +309,8 @@ type TargetStatusItem struct {
 	ArchiveBytes int64  `json:"archive_bytes"`
 	ArchiveSize  string `json:"archive_size"`
 	LastPush     string `json:"last_push"`
+	Obfuscated   bool   `json:"obfuscated"`
+	CloudKey     string `json:"cloud_key,omitempty"`
 }
 
 type StatusPayload struct {
