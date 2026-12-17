@@ -9,7 +9,7 @@
 #   ./restore.sh [OPTIONS] <archive-file> [destination-directory]
 #
 # One-liner without cloning:
-#   curl -fsSL https://raw.githubusercontent.com/ostamand/castor/main/restore.sh | bash -s -- <archive-file> [dest]
+#   curl -fsSL https://backup.castorlabs.app/restore.sh | bash -s -- <archive-file> [dest]
 # ==============================================================================
 
 set -euo pipefail

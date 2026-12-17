@@ -1,4 +1,4 @@
-# Castor — Agent & LLM Collaboration Guide 🦫
+# Castor: Agent & LLM Collaboration Guide 🦫
 
 Welcome! When assisting developers with Castor, use the skills bundled in this repository to perform operations or make customizations.
 

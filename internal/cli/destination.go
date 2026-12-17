@@ -575,7 +575,7 @@ func runDestinationAdd(cmd *cobra.Command, args []string) error {
 	if newDest.Provider == "gdrive" {
 		ctx := context.Background()
 		if _, err := auth.GetGoogleClientOptions(ctx); err != nil {
-			fmt.Println(lipgloss.NewStyle().Foreground(tui.ColorWarning).Render("💡 Notice: Remember to run 'castor auth gdrive' to connect your Google account."))
+			fmt.Println(lipgloss.NewStyle().Foreground(tui.ColorWarning).Render("💡 Notice: Remember to run 'castor auth login' to connect your Google account."))
 		}
 	}
 

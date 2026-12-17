@@ -63,7 +63,7 @@ func TestPushSingleDestinationMarksOthersStale(t *testing.T) {
 	firstFP := ts.Fingerprint
 
 	// 2. Change content, push only to 'a'
-	_ = os.WriteFile(filepath.Join(workDir, "a.md"), []byte("v2 — changed content"), 0644)
+	_ = os.WriteFile(filepath.Join(workDir, "a.md"), []byte("v2: changed content"), 0644)
 	pushDest = ""
 	if out, err := executeCommand("push", "--no-tui", "-d", "a", "--config", configPath); err != nil {
 		t.Fatalf("push -d a failed: %v\n%s", err, out)

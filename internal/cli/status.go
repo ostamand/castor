@@ -100,7 +100,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		sizeStr := "—"
+		sizeStr := "-"
 		if cipherBytes > 0 {
 			sizeStr = tui.FormatBytes(cipherBytes)
 			totalStorageBytes += cipherBytes

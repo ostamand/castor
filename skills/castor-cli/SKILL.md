@@ -63,7 +63,7 @@ When encryption is active (`encrypt = true`), Castor masks all cloud archive pat
 Local project: ~/Work/git/secret-app
 Cloud storage: namespace/vault/a1b2c3d4e5f67890.tar.zst.age
 ```
-- Cloud storage providers only see uniform, anonymous hexadecimal blobs—they cannot learn project names or directory hierarchies.
+- Cloud storage providers only see uniform, anonymous hexadecimal blobs; they cannot learn project names or directory hierarchies.
 - The human-readable target name and Git metadata remain 100% preserved inside the Age-encrypted sidecar manifest (`.meta.json.age`).
 - `castor status` displays `[vault]` indicators for obfuscated targets.
 - `castor push` automatically performs instant server-side moves (`storage.Mover`) when migrating targets into or out of the vault namespace with zero re-upload.

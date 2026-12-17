@@ -33,12 +33,12 @@ func currentVersion() string {
 // RootCmd is the primary CLI command for Castor
 var RootCmd = &cobra.Command{
 	Use:   "castor",
-	Short: "🦫 Castor — Fast, encrypted cloud archiving for developers",
+	Short: "🦫 Castor: Fast, encrypted cloud archiving for developers",
 	Long: `🦫 Castor (Castor canadensis)
 Nature's engineer and lodge builder.
 
 Castor protects your code and project workspaces by compressing, encrypting,
-and streaming them directly into cloud storage — keeping your work safe without slowing you down.`,
+and streaming them directly into cloud storage, keeping your work safe without slowing you down.`,
 	Version: currentVersion(),
 }
 

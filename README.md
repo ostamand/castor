@@ -6,7 +6,7 @@
 
 ### Effortless, private backups to the storage you already own.
 
-Back up all your projects, directories, and Git repositories in seconds directly to **Google Drive**, **Dropbox**, **GCS**, or your **home drive**—or all of them at the same time.<br>
+Back up all your projects, directories, and Git repositories in seconds directly to **Google Drive**, **Dropbox**, **GCS**, or your **home drive**, or all of them at the same time.<br>
 Encrypted by default, lightning-fast, and completely daemon-free.
 
 <p align="center">
@@ -17,10 +17,10 @@ Encrypted by default, lightning-fast, and completely daemon-free.
 </p>
 
 ```bash
-curl -fsSL https://ostamand.com/castor/install.sh | bash
+curl -fsSL https://backup.castorlabs.app/install.sh | bash
 ```
 
-[Website](https://ostamand.com/castor) • [CLI Guide](./skills/castor-cli/SKILL.md) • [Omarchy Plugin](https://ostamand.com/castor/omarchy)
+[Website](https://backup.castorlabs.app) • [Instructions](https://backup.castorlabs.app/instructions) • [CLI Guide](./skills/castor-cli/SKILL.md) • [Privacy](https://backup.castorlabs.app/privacy)
 
 </div>
 
@@ -37,28 +37,28 @@ Your Projects & Repos ───(Encrypted In-Memory Stream)───┬───
 
 ## ⚡ Feature Walkthroughs
 
-### 1. Zero-to-Hero Onboarding & Multi-Cloud Broadcast
-Initialize end-to-end Age encryption, configure multiple storage providers, register projects, and stream encrypted backups to all destinations simultaneously with zero disk overhead:
+### 1. Setup & First Backup
+Generate your Age encryption key, connect local or cloud storage, and stream encrypted backups to every destination at once:
 <p align="center">
-  <img src="assets/demos/demo-1-onboard.gif" alt="Castor Onboarding and Multi-Provider Fan-Out Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+  <img src="assets/demos/demo-1-onboard.gif" alt="Castor Setup and First Backup Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
 </p>
 
-### 2. Instant Zero-Download Secret Recovery (`castor cat`)
-Need an API key or database credential from a `.env` in cold storage? Inspect remote archives and pluck secrets directly into stdout or Unix pipes in milliseconds without downloading the archive or writing any temporary files:
+### 2. Grab a Single File (`castor cat`)
+Need a key from an old `.env` file? Decrypt and print a single file straight to your terminal in milliseconds, with no full download required:
 <p align="center">
-  <img src="assets/demos/demo-2-cat-secret.gif" alt="Castor Zero-Download Secret Recovery Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+  <img src="assets/demos/demo-2-cat-secret.gif" alt="Castor Grab a Single File Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
 </p>
 
-### 3. Workspace Auto-Discovery & Concurrent Push (`castor add --scan`)
-Point Castor at an entire directory tree. It automatically discovers Git repositories, filters out gigabytes of disposable build junk (`node_modules`, `.venv`, `target/`), and fans out parallel streaming workers:
+### 3. Scan All Repos (`castor add --scan`)
+Point Castor at your projects folder to find every Git repo automatically, skip `node_modules`, `.venv`, and `target/`, and back them all up in parallel:
 <p align="center">
-  <img src="assets/demos/demo-3-scan-push.gif" alt="Castor Workspace Discovery and Concurrent Push Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+  <img src="assets/demos/demo-3-scan-push.gif" alt="Castor Scan All Repos Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
 </p>
 
-### 4. Background Automation & Audit History (`castor schedule`)
-Enable automated backups in seconds with native Linux systemd user timers (AC-power only, idle I/O priority). Inspect backup schedule, next execution, and track run durations and sync metrics with a full audit history:
+### 4. Automatic Backups (`castor schedule`)
+Turn on daily background backups with a native Linux systemd timer (3 AM on AC power, zero idle RAM) and inspect past run history anytime:
 <p align="center">
-  <img src="assets/demos/demo-4-schedule.gif" alt="Castor Background Scheduling and Run History Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+  <img src="assets/demos/demo-4-schedule.gif" alt="Castor Automatic Backups Demo" width="960" style="max-width: 100%; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
 </p>
 
 ---
@@ -106,7 +106,7 @@ Downloaded an archive manually from Dropbox or Google Drive onto a machine witho
 ./restore.sh my-app.tar.zst.age
 
 # Or run in one line without cloning the repo:
-curl -fsSL https://raw.githubusercontent.com/ostamand/castor/main/restore.sh | bash -s -- my-app.tar.zst.age
+curl -fsSL https://backup.castorlabs.app/restore.sh | bash -s -- my-app.tar.zst.age
 
 # Pluck a single file (.env) straight to stdout:
 ./restore.sh -f .env my-app.tar.zst.age > .env
@@ -135,11 +135,11 @@ Your code and metadata remain strictly yours:
 ### 🎯 3. Explicit Targets & Multi-Destination Fan-Out
 * **Your Data Stays Where It Lives:** You never need to move repositories or drop files into a designated "Sync" folder. Castor reaches your projects wherever they are on your system.
 * **You Choose What Is Saved:** Backups are explicitly declared in `config.toml`. Nothing is synced without your approval.
-* **Stream Everywhere at Once:** Save to multiple places all at the same time—stream concurrently to Google Drive, Dropbox, GCS, and your local NAS in a single pass with failure isolation.
+* **Stream Everywhere at Once:** Save to multiple places all at the same time: stream concurrently to Google Drive, Dropbox, GCS, and your local NAS in a single pass with failure isolation.
 
 ### 🧘 4. You're in Control Always
 * **Zero Background Daemons:** No bloated desktop sync client running 24/7, eating 500 MB of RAM, thrashing CPU, indexing during a `git rebase`, or draining your laptop battery.
-* **Explicit & Predictable:** Backups run only when you invoke `castor push`—or on lightweight native timers (`castor schedule enable` uses `systemd` user timers on Linux; macOS users can schedule `castor push --no-tui` via `cron` or `launchd`).
+* **Explicit & Predictable:** Backups run only when you invoke `castor push`, or on lightweight native timers (`castor schedule enable` uses `systemd` user timers on Linux; macOS users can schedule `castor push --no-tui` via `cron` or `launchd`).
 
 ### 📦 5. 100% Git Fidelity & Clean Archives
 * **Never Lose Work Again:** Backs up full commit history, local branch heads, uncommitted WIP edits, untracked scratch files, and active stashes (`refs/stash`) bundled into `.castor/repo.bundle`.
@@ -176,7 +176,9 @@ Command | What It Does
 `castor schedule [enable\|disable\|status\|run\|logs\|history]` | Manage automated background backups (Linux systemd user timer) and audit history
 `castor verify [target]` | In-memory stream decryption & SHA-256 integrity verification
 `castor mv <target> <new-name>` | Renames a project and migrates remote cloud archives without re-uploading
+`castor rm <target>` | Removes a target from config (`--purge` also deletes remote cloud archives)
 `castor prune` | Safely cleans orphaned cloud archives no longer tracked in your config
+`castor upgrade` | Self-updates Castor from GitHub Releases with SHA-256 checksum verification
 `castor doctor` | Validates system tools, Age keys, config, and provider reachability
 `castor upgrade` | Self-updates Castor in-place with SHA-256 checksum verification
 
@@ -199,11 +201,10 @@ make install-skills   # Symlinks skills to ~/.gemini/config/skills/
 
 Need technical specifications or customization guides? Everything is documented in detail:
 
-* 📖 **[CLI Operations Reference (`skills/castor-cli/SKILL.md`)](./skills/castor-cli/SKILL.md)** — Complete reference for every command, flag, and recovery procedure.
-* 🛠️ **[Customization Guide (`skills/castor-customizer/SKILL.md`)](./skills/castor-customizer/SKILL.md)** — How to add new storage backends and tune compression.
-* 🔐 **[Security Policy (`SECURITY.md`)](./SECURITY.md)** — Cryptographic model, threat model, and vulnerability reporting.
-* 📋 **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md)** — Release history and notable changes.
-* 🐧 **[Omarchy Linux Plugin](https://ostamand.com/castor/omarchy)** — System bar status indicators, idle triggers, and desktop notifications.
+* 📖 **[CLI Operations Reference (`skills/castor-cli/SKILL.md`)](./skills/castor-cli/SKILL.md):** Complete reference for every command, flag, and recovery procedure.
+* 🛠️ **[Customization Guide (`skills/castor-customizer/SKILL.md`)](./skills/castor-customizer/SKILL.md):** How to add new storage backends and tune compression.
+* 🔐 **[Security Policy (`SECURITY.md`)](./SECURITY.md):** Cryptographic model, threat model, and vulnerability reporting.
+* 📋 **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md):** Release history and notable changes.
 
 ---
 

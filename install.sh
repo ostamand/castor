@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 🦫 Castor Installer
 # One-liner install:
-#   curl -fsSL https://raw.githubusercontent.com/ostamand/castor/main/install.sh | bash
+#   curl -fsSL https://backup.castorlabs.app/install.sh | bash
 
 set -euo pipefail
 
@@ -25,7 +25,7 @@ cat << 'EOF'
   \____\__,_|___/\__\___/|_|   
 EOF
 echo "${RESET}"
-echo "${BOLD}🦫 Installing Castor — Fast, Encrypted Cloud Archiving for Developers...${RESET}"
+echo "${BOLD}🦫 Installing Castor: Fast, Encrypted Cloud Archiving for Developers...${RESET}"
 echo
 
 # 1. Detect OS and Architecture

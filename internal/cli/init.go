@@ -142,7 +142,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		b.WriteString(labelStyle.Render("Public Key (saved automatically in config.toml):") + "\n")
 		b.WriteString("  " + valStyle.Render(cfg.Security.AgePublicKeys[0]) + "\n\n")
 
-		b.WriteString(secretStyle.Render("Secret Key (CONFIDENTIAL — REQUIRED TO RESTORE BACKUPS):") + "\n")
+		b.WriteString(secretStyle.Render("Secret Key (CONFIDENTIAL, REQUIRED TO RESTORE BACKUPS):") + "\n")
 		b.WriteString("  " + secretStyle.Render(secretKey) + "\n")
 		if copiedToClipboard {
 			b.WriteString("  " + lipgloss.NewStyle().Foreground(tui.ColorSuccess).Italic(true).Render("📋 Automatically copied to your clipboard!") + "\n")
@@ -152,7 +152,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		b.WriteString(tui.StyleBold.Render("👉 What to do right now:") + "\n")
 		b.WriteString("  1. Copy the Secret Key above (or paste from clipboard).\n")
 		b.WriteString("  2. Save it securely in your password manager (1Password, Bitwarden, Apple Keychain).\n")
-		b.WriteString("  3. Keep it safe — you will need it whenever restoring files on any device.\n\n")
+		b.WriteString("  3. Keep it safe, as you will need it whenever restoring files on any device.\n\n")
 
 		b.WriteString(warnStyle.Render("⚠️  Castor NEVER saves your Secret Key to disk.") + "\n")
 		b.WriteString("Because Castor uses true zero-knowledge end-to-end encryption,\n")

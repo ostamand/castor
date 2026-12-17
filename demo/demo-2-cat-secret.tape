@@ -33,7 +33,7 @@ Sleep 600ms
 Enter
 Sleep 3.5s
 
-# Step 3: Stream the secret .env straight to stdout — ZERO disk writes
+# Step 3: Stream the secret .env straight to stdout (ZERO disk writes)
 Type "castor cat api-backend .env"
 Sleep 600ms
 Enter

@@ -60,10 +60,10 @@ func RunInitForm(defaultNamespace string) (*InitFormResult, error) {
 				Title("Storage Destinations").
 				Description("Press [Space] to select one or more destinations to store your archives:").
 				Options(
-					huh.NewOption("Google Cloud Storage (GCS) — Fast, low-cost long-term cloud storage", "gcs"),
-					huh.NewOption("Google Drive — Back up directly to your personal or Workspace Drive", "gdrive"),
-					huh.NewOption("Dropbox — Back up directly to your personal or Team Dropbox", "dropbox"),
-					huh.NewOption("Local or External Drive / NAS — Back up to a local directory, USB drive, or NAS", "local"),
+					huh.NewOption("Google Cloud Storage (GCS): Fast, low-cost long-term cloud storage", "gcs"),
+					huh.NewOption("Google Drive: Back up directly to your personal or Workspace Drive", "gdrive"),
+					huh.NewOption("Dropbox: Back up directly to your personal or Team Dropbox", "dropbox"),
+					huh.NewOption("Local or External Drive / NAS: Back up to a local directory, USB drive, or NAS", "local"),
 				).
 				Value(&result.Providers).
 				Validate(func(v []string) error {
